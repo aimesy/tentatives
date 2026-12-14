@@ -10,12 +10,20 @@ document allowance. A ruling link contains the county and the permanent
 32-character ID. Search terms and table filters travel in view links only.
 
 The Judge menu lists judicial officers identified in the ruling, a court
-field or a matching calendar heading. A source description appears with the
+field or a matching calendar heading. For Butte probate, a court filename
+that names a judge can supply a surname when its date matches the printed
+calendar and the ruling. A source description appears with the
 name in the detail view and CSV. Some courts publish only initials, an
 unnamed department or a standing roster. Those sources can leave this field
 blank. A name in a quotation or an earlier case is insufficient. An
 assignment identifies the officer named for the matter and does not establish
-authorship.
+authorship. Spelling variants remain as printed. An unresolved conflict
+between signatures leaves the name blank.
+
+The viewer, CSV and LIVE count permanent ruling IDs within each county.
+Repeated identical entries on different pages of a PDF share one link.
+The detail view lists each page and the CSV includes
+`additional_source_pages`. The underlying table retains all references.
 
 ## Building the indexes
 

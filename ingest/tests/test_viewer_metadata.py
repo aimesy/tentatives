@@ -184,3 +184,47 @@ def test_slice_refresh_only_changes_derived_metadata(tmp_path, monkeypatch):
     assert slice_rulings.process_county(county, force=False, refresh_headers=True)[0] == 0
     assert len(seen) == 2
     assert pq.read_table(table).to_pylist() == [original]
+
+
+def test_webforms_double_spacing_and_conflicting_signatures():
+    text = "Dated: January 3, 2026\n_____\n\nTaylor\n\nA. Smith\n\nJudge\n\nof the Superior Court"
+    assert parse("los-angeles", full_text=text)["judge"] == "Taylor A. Smith"
+    assert parse("los-angeles", full_text=text + "\n\n" + text.replace("Smith", "Slate")) == {}
+    assert parse("los-angeles", full_text="Judge Lori Smith, Department 2\n\n" + text) == {}
+    assert parse("los-angeles", full_text="Case Number: A Hearing Date: June\nCase Number: B Hearing Date: May\n" + text) == {}
+    assert parse("los-angeles", full_text="Date:\nJune 3, 2026\n\nHON. ALEX PECK\n\nPLEASE TAKE NOTICE:")["judge"] == "Alex Peck"
+    assert parse("los-angeles", full_text="Department\nP, Judge Taylor Jones\n\nPlaintiff’s\nMotion", dept="P")["judge"] == "Taylor Jones"
+    assert parse("los-angeles", full_text="JUDGE/DEPT: Nelson/Some City, 2")["judge"] == "Judge Nelson"
+    assert parse("los-angeles", full_text="JUDGE/DEPT: Nelson/Some City, 22") == {}
+
+
+def test_specific_local_calendar_layouts():
+    assert parse("amador", full_text="TENTATIVE RULING:\nThis tentative ruling is issued by Commissioner Alex Hill. Any party who objects")["judge"] == "Alex Hill"
+    assert parse("amador", "This tentative ruling is issued by Commissioner Alex Hill. Any party who objects") == {}
+    assert parse("calaveras", "Calaveras Superior Court\nCourtroom 1, Hon. Dana Smith\n9:00")["judge"] == "Dana Smith"
+    assert parse("calaveras", "A prior hearing for this matter\nHon. Dana Smith\nCourtroom 1") == {}
+    assert parse("ventura", full_text="Judge Smith; Dept. 2")["judge"] == "Judge Smith"
+    assert parse("ventura", full_text="Hon. Alex Smith; Dept. 22") == {}
+    assert parse("ventura", full_text="Presiding Judge Robin Scott is covering Courtroom 2 matters on this date.")["judge"] == "Robin Scott"
+    records = [row(dept=None), row(dept="3", ruling_id="cd" * 16)]
+    text = "The following tentative rulings are issued by Commissioner Robin Hill.\n1. Case"
+    assert len(source_metadata("nevada", records, text)) == 2
+    assert not source_metadata("nevada", records, text.replace("rulings are", "ruling is"))
+
+
+def test_signature_must_be_local_and_match_present_calendar():
+    text = "Dated: 2026 _____\nHon. Dana B. Smith\nJudge of the Superior Court"
+    assert parse("santa-clara", full_text=text)["judge"] == "Dana B. Smith"
+    assert parse("santa-clara", full_text=text + "\nPrior order discussed above.") == {}
+    assert parse("san-bernardino", "Department 2 - Judge Dana Smith", full_text=text)["judge"] == "Dana B. Smith"
+    assert parse("san-bernardino", "Department 2 - Judge Erin Smith", full_text=text) == {}
+
+
+def test_butte_named_court_pdf_only_when_date_and_calendar_match():
+    heading = "April 1, 2026\nCurrent Probate Tentative Rulings"
+    url = "https://www.butte.courts.ca.gov/system/files/tentative-rulings/2026-04-01-judge-green-probate-tentative-rulings-ada.pdf"
+    defi = dict(style="butte-probate-table", source_url=url)
+    assert parse("butte", heading, **defi) == {"judge": "Judge Green", "judge_source": "Court PDF filename · Surname only"}
+    assert parse("butte", heading, hearing_date="2026-04-11", **defi) == {}
+    assert parse("butte", heading.replace("April 1", "April 11"), **defi) == {}
+    assert parse("butte", heading, style=defi["style"], source_url=url.replace("www.butte", "other")) == {}

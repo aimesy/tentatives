@@ -20,6 +20,8 @@ const records = Object.fromEntries(manifest.map(({ slug }, k) => [slug, Array.fr
   outcome: "other", body_text: "An opening line.",
 }))]));
 const target = records.alpha[1];
+target.page_start = 3;
+records.alpha.push({ ...target, page_start: 6, ingest_ts: "2026-06-02" });
 const link = "?counties=alpha&r=" + target.ruling_id;
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
@@ -79,6 +81,7 @@ async function test(browser) {
   await visible("#overlay.open");
   await page.waitForFunction(() => document.querySelector("#modal-full").textContent === "Complete EX-101");
   assert.deepEqual(texts, [target.ruling_id, target.ruling_id]);
+  assert.match(await page.innerText("#modal-meta"), /p\.3, p\.6/);
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => !document.querySelector("#overlay.open") && !new URL(location.href).searchParams.has("r"));
 

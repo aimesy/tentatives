@@ -333,6 +333,29 @@ function normalizeRow(row) {
   return row;
 }
 
+// A court PDF can repeat the same entry on more than one page.
+// Retain the page references while counting a permanent ruling only once.
+function countyRows(records) {
+  const seen = new Map();
+  const rows = [];
+  const extra = new Set(["page_start", "page_end", "ingest_ts"]);
+  for (const record of records) {
+    const first = seen.get(record.ruling_id);
+    if (first && Object.keys(record).every((k) => extra.has(k) || first[k] === record[k])
+        && Object.keys(first).every((k) => extra.has(k) || k in record)) {
+      const label = pageRangeLabel(record);
+      if (label && label !== pageRangeLabel(first)) {
+        if (!first._alsoOn) Object.defineProperty(first, "_alsoOn", { value: new Set() });
+        first._alsoOn.add(label);
+      }
+      continue;
+    }
+    if (!first) seen.set(record.ruling_id, record);
+    rows.push(record);
+  }
+  return rows.map(normalizeRow);
+}
+
 function indexCounty(rows) {
   // Calendar sequence numbers restart in each source file. Keep unique short
   // labels compact, and only suffix labels shared by distinct ruling IDs.
@@ -425,7 +448,7 @@ function startCountyLoad(slug) {
   setCountyStatus(slug, "downloading", "starting download...");
   const load = (async () => {
     try {
-      const rows = (await fetchAndParse(county)).map(normalizeRow);
+      const rows = countyRows(await fetchAndParse(county));
       indexCounty(rows);
       if (state.selectedCounties.has(slug)) {
         state.loadedCounties.set(slug, rows);
@@ -1232,14 +1255,18 @@ async function copyText(text) {
   }
 }
 
-function flashCopied(el, original) {
+const copyTimers = new WeakMap();
+function clearCopied(el, label) {
+  clearTimeout(copyTimers.get(el));
+  copyTimers.delete(el);
+  el.classList.remove("copied");
+  el.textContent = label;
+}
+function flashCopied(el, label, feedback = "Copied!") {
+  clearTimeout(copyTimers.get(el));
   el.classList.add("copied");
-  const before = original ?? el.textContent;
-  el.textContent = "Copied!";
-  setTimeout(() => {
-    el.classList.remove("copied");
-    el.textContent = before;
-  }, 1200);
+  el.textContent = feedback;
+  copyTimers.set(el, setTimeout(() => clearCopied(el, label), 1200));
 }
 
 const returnFocus = new Map();
@@ -1275,6 +1302,7 @@ function openModal(rowOrIdx) {
     r.dept ? { label: `Dept ${r.dept}` } : null,
     r.judge ? { label: [r.judge, r.judge_source].filter(Boolean).join(" · ") } : null,
     r.division ? { label: r.division } : null,
+    r._alsoOn ? { label: "Source pages: " + [pageRangeLabel(r), ...r._alsoOn].filter(Boolean).join(", ") } : null,
     { label: [r.hearing_date, r.date_source].filter(Boolean).join(" · ") || "Undated" },
     { label: r.status === "pending" ? "pending" : ((r.outcome || "other") + (r.conditional ? " (conditional)" : "")) },
     r.continued_to ? { label: `continued -> ${r.continued_to}` } : null,
@@ -1312,6 +1340,7 @@ function openModal(rowOrIdx) {
     sourceBtn.hidden = true;
   }
 
+  if ($("modal-share").dataset.id !== rowKey(r)) clearCopied($("modal-share"), "Copy link");
   $("modal-share").dataset.id = rowKey(r);
   $("modal-share").dataset.county = r.county || "";
   showDialog("overlay", "modal-close");
@@ -1818,7 +1847,7 @@ function exportCsv() {
   const cols = [
     "id", "county", "dept", "judge", "hearing_date", "case_number", "case_title",
     "motion_type", "outcome", "conditional", "continued_to",
-    "page_start", "page_end", "source_url", "ruling_id", "ruling_url", "judge_source", "date_source",
+    "page_start", "page_end", "source_url", "ruling_id", "ruling_url", "judge_source", "date_source", "additional_source_pages",
   ];
   const header = cols.map(csvCell).join(",");
   const lines = [header];
@@ -1842,6 +1871,7 @@ function exportCsv() {
       ruling_url: modalUrlFor(r),
       judge_source: r.judge_source,
       date_source: r.date_source,
+      additional_source_pages: r._alsoOn ? [...r._alsoOn].join(", ") : "",
     };
     lines.push(cols.map((c) => csvCell(out[c])).join(","));
   }
@@ -2096,17 +2126,8 @@ function wire() {
       const row = state.filtered[Number(tr.dataset.idx)];
       const url = modalUrlFor(row || tr.dataset.id);
       const ok = await copyText(url);
-      if (ok) {
-        share.classList.add("copied");
-        const orig = share.textContent;
-        share.textContent = "OK";
-        setTimeout(() => {
-          share.classList.remove("copied");
-          share.textContent = orig;
-        }, 1100);
-      } else {
-        window.alert(url);
-      }
+      if (ok) flashCopied(share, "URL", "OK");
+      else window.alert(url);
       return;
     }
     const title = e.target.closest(".case-title-link");
@@ -2178,7 +2199,8 @@ function wire() {
     if (!id) return;
     const url = modalUrlFor(id, shareBtn.dataset.county || "");
     const ok = await copyText(url);
-    if (ok) flashCopied($("modal-share"), "Copy link");
+    if (shareBtn.dataset.id !== id) return;
+    if (ok) flashCopied(shareBtn, "Copy link");
     else window.alert(url);
   });
 
