@@ -48,6 +48,14 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     root = Path.cwd()
+    sparse = subprocess.run(
+        ["git", "config", "--bool", "--get", "core.sparseCheckout"],
+        capture_output=True, text=True,
+    )
+    if sparse.stdout.strip() != "true":
+        # Running sparse-checkout add in a full clone would hide unrelated files.
+        print("Full checkout, no sparse rules needed")
+        return
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.days)
     tracked = set(subprocess.run(
         ["git", "ls-tree", "-r", "--name-only", "HEAD", "--", "archive"],
@@ -73,8 +81,11 @@ def main() -> None:
             if row.get("source_sha256") in seen or moment is None or moment < cutoff or not row.get("archive_path"):
                 continue
             candidates.append(row["archive_path"])
-        want.update(path for path in candidates if path in tracked and not (root / path).exists())
-    print(f"{len(want)} recent unparsed sources and sidecars to check out")
+        # git add --sparse committed this run's files without adding checkout
+        # rules for them. Adding just the missing files would hide the new
+        # captures when Git reapplies the rules, before OCR or parsing.
+        want.update(path for path in candidates if path in tracked)
+    print(f"{len(want)} recent unparsed sources and sidecars to keep in the checkout")
     if want and not args.dry_run:
         subprocess.run(
             ["git", "sparse-checkout", "add", "--stdin"],

@@ -1,8 +1,8 @@
 # Daily Harvest
 
 Courts delete tentative rulings within days, so a missed harvest loses them.
-The daily harvest runs on counsel-factory to keep its downloads and Git
-transfers off courtproj. Court fetches and local rechecks use existing VPN
+The primary harvest is scheduled on counsel-factory. Courtproj checks the
+result and takes over if needed. Court fetches and local rechecks use existing VPN
 lanes. The GitHub Actions capture fallback is disabled.
 
 ## Counsel-factory
@@ -26,14 +26,15 @@ is removed when the run ends; logs go to `/var/log/tentatives-harvest.log` and
    --summary-json`, records the result in `status/harvest.json`
    (`ops/harvest_status.py`), and pushes the raw captures before anything
    else can fail.
-5. Checks out the sources captured in the last 14 days that no parquet row
-   names yet (`ops/materialize_recent.py`), then OCRs, parses, slices,
+5. Retries counties that need a recheck through another VPN lane and pushes
+   those captures before parsing.
+6. Keeps the last 14 days of unparsed sources in the sparse checkout,
+   including files just committed by this run (`ops/materialize_recent.py`).
+   It then OCRs, parses, slices,
    refreshes LIVE (in a sparse checkout `update-readme.py` reads the archive's
    file sizes from GitHub's tree API, since `git ls-tree -l` would fetch every
    blob) and builds the viewer data, and pushes that.
-6. Fetches the counties to recheck again, through the fallback VPN lane
-   (`TENTATIVES_FALLBACK_LANES` in /etc/tentatives-harvest.env), and pushes
-   them. After its own pushes it starts Parse new PDFs if parsing failed, and
+7. After its own pushes it starts Parse new PDFs if parsing failed, and
    Deploy site when the county list changed. It no longer starts Backfill
    captures: that workflow fetches from GitHub's IP, and it is disabled
    (2026-11-18). Every court fetch goes through a Surfshark or PIA lane:
@@ -43,6 +44,16 @@ is removed when the run ends; logs go to `/var/log/tentatives-harvest.log` and
 Every harvest commit says `[skip ci]`, so none starts a workflow.
 `tentatives-harvest-wayback.timer` runs the bounded Wayback check (50 refs a
 county) Sundays at 4:17 AM Pacific through the same script.
+
+## Courtproj backup
+
+At 6:15, 8:15 and 10:15 PM Pacific, `tentatives-courtproj-backup.timer`
+checks the Pacific date and the capture and parse results in
+`tentatives-data/status/harvest.json`. It skips a successful day and
+leaves a run in progress alone for its first two hours. Otherwise it runs
+the live harvest from the current code through a shared VPN lane.
+The backup checks the preceding 14 days on the Ventura and Monterey
+date search pages. These checks cover the daily harvest only.
 
 ## Repeat downloads
 

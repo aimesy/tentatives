@@ -8,29 +8,34 @@ workflows named here run in `aimesy/tentatives-data` and check out this code at
 
 ## Canonical Daily Loop
 
-The primary routine is the courtproj harvest, `ops/courtproj-harvest.sh`, at
-5 PM Pacific; Backfill captures (`.github/workflows/backfill.yml` in
-`aimesy/tentatives-data`) runs the same loop only as its fallback
-([harvest.md](harvest.md)).
+The primary harvest is scheduled on counsel-factory at 5 PM Pacific.
+Courtproj checks the result three times each evening and runs the same
+`ops/courtproj-harvest.sh` if needed. The GitHub Actions court fetcher is
+disabled. See [Daily Harvest](harvest.md).
 
 Daily live run:
 
 1. Capture all routine-enabled county sources with `ingest.backfill --live`.
-2. Treat a run that archives zero refs as failed, and recheck counties whose
-   discovery or fetches failed in GitHub Actions.
+2. Push raw captures first. Recheck failed counties through a fallback VPN
+   lane, or all counties if the run archived zero refs. Keep both new and
+   earlier unparsed captures in the sparse checkout.
 3. Run `ingest.ocr_missing_text` so image-only PDFs get searchable sidecars.
 4. Run `ingest.orchestrate` so new sources become normalized Parquet rows.
 5. Run `ingest.slice_rulings` so viewer links target the right raw PDF pages.
 6. Run `update-readme.py` to refresh README/LIVE metrics and
-   `site/counties.json`.
+   `site/counties.json`, then `ingest.build_viewer_data` to refresh summaries
+   and individual ruling text.
 7. Commit `archive/`, `data/`, `site/counties.json`, `README.md`, and
    `LIVE.md`.
 8. Rebase before pushing if `master` moved.
 9. File or update a GitHub issue on failure.
 
+The harvest starts Parse new PDFs if parsing failed. A changed county list
+triggers Deploy site after a successful push.
+
 Weekly Wayback run:
 
-1. Run the same loop in bounded Wayback mode (courtproj, Sundays).
+1. Run the same loop in bounded Wayback mode (Sundays at 4:17 AM Pacific on the primary host).
 2. Keep CDX work conservative until a URL family is proven stable.
 3. Preserve every captured source. Do not trim archive material to make a count
    look cleaner.
@@ -46,7 +51,7 @@ list only a subset of county databases in the viewer.
 `.github/workflows/ocr.yml` is manual. Use it for bounded OCR/reparse work when
 a county has image-only PDFs or a parser migration needs a deliberate reparse.
 
-The courtproj harvest works in a temporary sparse clone and runs the full loop
+The daily harvest works in a temporary sparse clone and runs the full loop
 itself; it does not depend on `Parse new PDFs` to finish the job. Its commits
 say `[skip ci]`, so they start no workflow.
 

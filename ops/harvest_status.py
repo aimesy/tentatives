@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Record the courtproj harvest in status/harvest.json and pick the counties
-GitHub Actions should recheck (docs/harvest.md).
+"""Record the daily harvest and choose counties to recheck (docs/harvest.md).
 
-The status file lives in aimesy/tentatives-data. The 6 PM fallback check in
-its Backfill captures workflow reads it to decide whether to run at all.
+The courtproj backup checks status/harvest.json in aimesy/tentatives-data
+to decide whether the live capture and parse need another run.
 
   harvest_status.py start   STATUS --date YYYY-MM-DD --code SHA
   harvest_status.py capture STATUS --summary SUMMARY.json --exit N
