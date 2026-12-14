@@ -32,6 +32,7 @@ from xml.sax.saxutils import escape
 import pikepdf
 import pyarrow.parquet as pq
 
+from ingest.build_viewer_data import apply_calendar, calendar_for_rows
 from ingest.rulings_store import read_county_table
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
@@ -172,13 +173,21 @@ def write_text_ruling_pdf(row: dict, out: Path) -> int:
     return out.stat().st_size
 
 
-def process_county(county: str, *, force: bool) -> tuple[int, int, int]:
+def corrected_header(row: dict, calendars: dict) -> dict:
+    """Use the index's calendar fields without altering the source or body."""
+    result = row.copy()
+    apply_calendar(result, row, calendars)
+    return result
+
+
+def process_county(county: str, *, force: bool, refresh_headers: bool = False) -> tuple[int, int, int]:
     """Slice every ruling for `county`. Returns (made, skipped, missing_source)."""
     parquet_path = DATA / county / "rulings.parquet"
     if not parquet_path.exists():
         return 0, 0, 0
     table = read_county_table(parquet_path.parent)
     rows = table.to_pylist()
+    calendars = None
     made = skipped = missing_source = 0
     for row in rows:
         ruling_id = row["ruling_id"]
@@ -188,6 +197,22 @@ def process_county(county: str, *, force: bool) -> tuple[int, int, int]:
         if not (ruling_id and source_sha):
             continue
         out = slice_path(county, ruling_id)
+        if refresh_headers:
+            # This mode only refreshes derived page-capture PDFs. Never
+            # regenerate a court-supplied slice as a text stand-in.
+            html = ARCHIVE / county / "pages" / source_sha[:2] / f"{source_sha}.html"
+            if not exists_or_sparse_tracked(html) or exists_or_sparse_tracked(source_pdf_path(county, source_sha)):
+                skipped += 1
+                continue
+            if calendars is None:
+                calendars = calendar_for_rows(parquet_path.parent, rows)
+            result = corrected_header(row, calendars)
+            if "original_dept" in result or "original_hearing_date" in result:
+                write_text_ruling_pdf(result, out)
+                made += 1
+            else:
+                skipped += 1
+            continue
         if exists_or_sparse_tracked(out) and not force:
             skipped += 1
             continue
@@ -205,7 +230,9 @@ def process_county(county: str, *, force: bool) -> tuple[int, int, int]:
                 continue
             # Page-capture rows have no source PDF/DOCX to slice, but the
             # viewer still expects a per-ruling PDF target.
-            write_text_ruling_pdf(row, out)
+            if calendars is None:
+                calendars = calendar_for_rows(parquet_path.parent, rows)
+            write_text_ruling_pdf(corrected_header(row, calendars), out)
             made += 1
             continue
         if not (page_start and page_end):
@@ -234,7 +261,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Rewrite slices even when an existing file is present",
     )
+    parser.add_argument(
+        "--refresh-headers",
+        action="store_true",
+        help="Only rebuild HTML-derived PDFs with corrected calendar dates or departments",
+    )
     args = parser.parse_args(argv)
+    if args.force and args.refresh_headers:
+        parser.error("choose either --force or --refresh-headers")
 
     counties = (
         [args.county]
@@ -243,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     total_made = 0
     for c in sorted(counties):
-        made, _, _ = process_county(c, force=args.force)
+        made, _, _ = process_county(c, force=args.force, refresh_headers=args.refresh_headers)
         total_made += made
     print(f"\nTotal new slices: {total_made}")
     return 0

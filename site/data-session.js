@@ -79,7 +79,11 @@ function turnstileReady(timeoutMs = 20000) {
       };
       poll();
     });
-    scriptPromise.catch(() => { scriptPromise = null; });
+    scriptPromise.catch(() => {
+      scriptPromise = null;
+      // A failed script element otherwise prevents a genuine user retry.
+      if (!window.turnstile?.render) document.querySelector(`script[src="${TURNSTILE_SCRIPT}"]`)?.remove();
+    });
   }
   return scriptPromise;
 }
@@ -127,7 +131,6 @@ export function createDataSession({ root, match = null, onCheck = null }) {
   let sessionPromise = null;
   let refreshing = null;
   let widgetId = null;
-  let pendingCheck = null;
   let failedChecks = 0;
   let checkVisible = false;
 
@@ -139,25 +142,40 @@ export function createDataSession({ root, match = null, onCheck = null }) {
   function token(visible) {
     return oneCheckAtATime(() => turnstileReady().then((ts) => new Promise((resolve, reject) => {
       checkBox();
-      // A new check replaces any earlier one, which must not wait forever.
-      pendingCheck?.(new Error("The human check was restarted."));
-      pendingCheck = reject;
       if (widgetId !== null) ts.remove(widgetId);
+      let complete = false;
+      const finish = (error, value) => {
+        if (complete) return;
+        complete = true;
+        clearTimeout(timer);
+        showBox(false);
+        if (error) reject(error);
+        else resolve(value);
+      };
+      const timedOut = () => finish(new Error("The browser check timed out. Please retry."));
+      // Bound a stalled frame as well as the script download. Ignore late
+      // callbacks after a timeout so they cannot cover a newer check.
+      const timer = setTimeout(timedOut, 180000);
       const options = {
         sitekey: TURNSTILE_SITEKEY,
         appearance: visible ? "always" : "interaction-only",
         retry: "never",
-        callback: (t) => { showBox(false); resolve(t); },
+        callback: (t) => finish(null, t),
+        "timeout-callback": timedOut,
+        "expired-callback": timedOut,
         "error-callback": (code) => {
-          showBox(false);
-          reject(new Error(`The human check failed (${code}).`));
+          finish(new Error(`The human check failed (${code}).`));
           return true;
         },
-        "before-interactive-callback": () => showBox(true),
+        "before-interactive-callback": () => { if (!complete) showBox(true); },
       };
       if (visible) options.action = VISIBLE_ACTION;
-      widgetId = ts.render(widgetSlot, options);
-      if (visible) showBox(true);
+      try {
+        widgetId = ts.render(widgetSlot, options);
+        if (visible && !complete) showBox(true);
+      } catch (error) {
+        finish(error);
+      }
     })));
   }
 
@@ -172,6 +190,7 @@ export function createDataSession({ root, match = null, onCheck = null }) {
       const t = await token(visible);
       const res = await nativeFetch(`${root}session`, {
         method: "POST",
+        signal: AbortSignal.timeout(30000),
         credentials: "include",
         headers: { "Content-Type": "text/plain" },
         body: pendingKey ? JSON.stringify({ token: t, key: pendingKey }) : t,
@@ -238,7 +257,7 @@ export function createDataSession({ root, match = null, onCheck = null }) {
   // request (a viewer's own fetch with its timeout, for example).
   async function sessionFetch(url, init = {}, raw = nativeFetch) {
     if (!owns(url)) return raw(url, init);
-    await ensure().catch(() => {});
+    await ensure();
     let res = await raw(url, { ...init, credentials: "include" });
     if (res.status === 401) {
       await renew(res);
@@ -265,7 +284,9 @@ export function createDataSession({ root, match = null, onCheck = null }) {
       const tab = blank ? window.open("about:blank", "_blank") : null;
       if (tab) tab.opener = null;
       try {
-        await sessionFetch(href, { method: "HEAD" });
+        const res = await sessionFetch(href, { method: "HEAD" }, (url, init) =>
+          nativeFetch(url, { ...init, signal: AbortSignal.timeout(45000) }));
+        if (!res.ok) throw new Error(`PDF unavailable (HTTP ${res.status}). Please retry.`);
         if (tab) tab.location.replace(href);
         else if (blank) window.open(href, "_blank", "noopener");
         else location.assign(href);

@@ -13,21 +13,17 @@
 
 // ============================================================ CONSTANTS
 
-const DEFAULT_COUNTIES = [
-  { slug: "el-dorado",    label: "El Dorado",    code: "ELD" },
-  { slug: "contra-costa", label: "Contra Costa", code: "CC"  },
-  { slug: "placer",       label: "Placer",       code: "PLA" },
-];
-
-let KNOWN_COUNTIES = DEFAULT_COUNTIES;
-let COUNTY_LABEL = Object.fromEntries(DEFAULT_COUNTIES.map((c) => [c.slug, c.label]));
-let COUNTY_CODE  = Object.fromEntries(DEFAULT_COUNTIES.map((c) => [c.slug, c.code]));
-let COUNTY_BY_CODE = Object.fromEntries(DEFAULT_COUNTIES.map((c) => [c.code, c.slug]));
+let KNOWN_COUNTIES = [];
+let COUNTY_LABEL = {};
+let COUNTY_CODE = {};
+let COUNTY_BY_CODE = {};
 
 const FILTER_IDS = ["q", "from", "to"];
 const SEARCH_FIELDS = [
   "case_number",
   "case_title",
+  "_shortId",
+  "ruling_id",
   "judge",
   "motion_type",
   "outcome_text",
@@ -51,7 +47,7 @@ const LINK_PROTOCOLS = new Set(["http:", "https:"]);
 // to default-check. The popup uses search-first UX: nothing is selected
 // initially, the list is capped, and Apply with empty selection means
 // "no filter" rather than "filter to empty set".
-const HIGH_CARDINALITY_FILTER_COLS = new Set(["case_title"]);
+const HIGH_CARDINALITY_FILTER_COLS = new Set(["case_title", "motion_type"]);
 const HIGH_CARD_RENDER_CAP = 200;
 const COL_FILTER_LABELS = {
   county:      "County",
@@ -105,6 +101,7 @@ const state = {
   viewMode: readStoredViewMode(),
   selectedRowId: "",
   colVisibility: {},
+  checking: false,
   pendingFocusId: null, // ?r=<id> to auto-open after load
 };
 
@@ -134,8 +131,14 @@ const DATA_WORKER = "https://tentatives-data.amyc.us/";
 // The Worker's browser check (data-session.js): a session cookie from a
 // passed Turnstile check, sent with every data request. Slice PDF links are
 // checked before their tab opens.
-import { createDataSession } from "./data-session.js?v=20261003-browser-check-2";
-const dataSession = createDataSession({ root: DATA_WORKER });
+import { createDataSession } from "./data-session.js?v=20261214-retry";
+const dataSession = createDataSession({
+  root: DATA_WORKER,
+  onCheck(active) {
+    state.checking = active;
+    updateCountyLoadStatus(selectedLoadState());
+  },
+});
 dataSession.guardLinks({ match: (href) => href.startsWith(DATA_WORKER) && href.includes("/archive/") });
 const DEFAULT_BRANCH = "master";
 // Copied from worker/data/release.js; site/check-static.mjs fails if the two differ.
@@ -147,65 +150,60 @@ let resolvedDataSourcePromise = null;
 const rulingTextLoads = new Map();
 
 async function loadCountyManifest() {
-  try {
-    const r = await fetch("counties.json", { cache: "no-store" });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    const counties = await r.json();
-    if (!Array.isArray(counties)) throw new Error("manifest is not an array");
-    const valid = counties
-      .map((c) => ({
-        slug:  String(c.slug || "").trim(),
-        label: String(c.label || c.slug || "").trim(),
-        code:  String(c.code || c.slug || "").trim().toUpperCase(),
-      }))
-      .filter((c) => c.slug && c.label);
-    if (valid.length) {
-      KNOWN_COUNTIES = valid;
-      COUNTY_LABEL = Object.fromEntries(valid.map((c) => [c.slug, c.label]));
-      COUNTY_CODE  = Object.fromEntries(valid.map((c) => [c.slug, c.code]));
-      COUNTY_BY_CODE = Object.fromEntries(valid.map((c) => [c.code, c.slug]));
-    }
-  } catch (e) {
-    console.warn("Using fallback county manifest:", e);
+  const r = await fetch("counties.json", { cache: "no-store", signal: AbortSignal.timeout(20000) });
+  if (!r.ok) throw new Error(`County list unavailable (HTTP ${r.status}).`);
+  const counties = await r.json();
+  if (!Array.isArray(counties) || !counties.length ||
+      counties.some((c) => !/^[a-z0-9-]+$/.test(c?.slug || "") || !c.label || !c.code) ||
+      new Set(counties.map((c) => c.slug)).size !== counties.length) {
+    throw new Error("The county list could not be read.");
   }
+  KNOWN_COUNTIES = counties;
+  COUNTY_LABEL = Object.fromEntries(counties.map((c) => [c.slug, c.label]));
+  COUNTY_CODE = Object.fromEntries(counties.map((c) => [c.slug, c.code]));
+  COUNTY_BY_CODE = Object.fromEntries(counties.map((c) => [c.code, c.slug]));
 }
 
 // The commit to read from the data Worker, or else the branch head; on
 // localhost, the folder above data/ in a local checkout.
-async function resolveDataSource() {
+async function resolveDataSource(slug) {
   if (resolvedDataSource) return resolvedDataSource;
   if (!resolvedDataSourcePromise) {
     resolvedDataSourcePromise = (async () => {
       if (LOCAL_HOSTS.has(window.location.hostname)) {
-        const baseChecks = await Promise.all(LOCAL_BASE_CANDIDATES.map(async (base) => {
-          const checks = await Promise.all(KNOWN_COUNTIES.map(async (county) => {
-            try {
-              const r = await fetch(`${base}data/${county.slug}/summary.json`, { method: "HEAD" });
-              return r.ok;
-            } catch {
-              return false;
-            }
-          }));
-          return { base, ok: checks.some(Boolean) };
-        }));
-        const match = baseChecks.find((candidate) => candidate.ok);
-        return { local: true, base: match ? match.base : LOCAL_BASE_CANDIDATES[0] };
+        for (const base of LOCAL_BASE_CANDIDATES) {
+          const path = `${base}data/${slug}/summary.json`;
+          const response = await fetch(path, { method: "HEAD" }).catch(() => null);
+          if (response?.ok) return { local: true, base };
+        }
+        return { local: true, base: LOCAL_BASE_CANDIDATES[0] };
       }
+      // The reader can browse the directory without a check. Wait for the
+      // session once, before starting the /ref timeout or any data request.
+      await dataSession.ensure();
+      let response;
       try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 6000);
-        const r = await dataSession.fetch(`${DATA_WORKER}ref`, { signal: ctrl.signal });
-        clearTimeout(timer);
-        const sha = (await r.text()).trim();
-        if (r.ok && /^[0-9a-f]{40}$/.test(sha)) return { local: false, ref: sha };
-      } catch {
-        // Offline or timed out: fall back to the branch head.
+        response = await dataSession.fetch(`${DATA_WORKER}ref`, {}, (url, init) =>
+          fetch(url, { ...init, signal: AbortSignal.timeout(10000) }));
+        const ref = (await response.text()).trim();
+        if (response.ok && /^[0-9a-f]{40}$/.test(ref)) return { local: false, ref };
+      } catch (e) {
+        if (e.name !== "TypeError" && e.name !== "TimeoutError") throw e;
       }
+      if (response?.status === 429) throw new Error("Too many requests. Wait a moment and retry.");
       return { local: false, ref: DEFAULT_BRANCH };
-    })();
+    })().catch((error) => {
+      resolvedDataSourcePromise = null;
+      throw error;
+    });
   }
   resolvedDataSource = await resolvedDataSourcePromise;
   return resolvedDataSource;
+}
+
+// Start a separate network timeout for each transfer, after any interaction.
+function timedFetch(url, init) {
+  return fetch(url, { ...init, signal: AbortSignal.timeout(120000) });
 }
 
 // The URL of one repository file the data Worker serves, or null.
@@ -216,7 +214,7 @@ function dataUrl(path) {
 }
 
 async function fetchAndParse(county) {
-  await resolveDataSource();
+  await resolveDataSource(county.slug);
   const url = dataUrl(`data/${county.slug}/summary.json`);
   if (!url) throw new Error(`bad county slug ${county.slug}`);
   if (state.selectedCounties.has(county.slug)) {
@@ -224,15 +222,13 @@ async function fetchAndParse(county) {
   }
   let res;
   try {
-    res = await dataSession.fetch(url);
+    res = await dataSession.fetch(url, {}, timedFetch);
   } catch (e) {
     // A refusal from the Worker (a limit, a failed check) is shown as sent.
     if (e?.name === "DataRefusal") throw e;
     throw new Error(`network error: ${e.message || e}`);
   }
-  if (res.status === 404) {
-    return [];
-  }
+  if (res.status === 404) throw new Error(`No index found for ${county.label} (HTTP 404).`);
   if (!res.ok) {
     throw new Error(`HTTP ${res.status}`);
   }
@@ -240,7 +236,9 @@ async function fetchAndParse(county) {
     setCountyStatus(county.slug, "downloading", "parsing data file...");
   }
   const rows = await res.json();
-  if (!Array.isArray(rows)) throw new Error("invalid county summary");
+  if (!Array.isArray(rows) || rows.some((row) => row?.county !== county.slug || !/^[0-9a-f]{32}$/.test(row.ruling_id))) {
+    throw new Error(`Invalid index for ${county.label}.`);
+  }
   return rows;
 }
 
@@ -256,9 +254,9 @@ async function loadRulingText(row) {
     // production always asks the metered per-ruling route.
     let res;
     if (resolvedDataSource.local) {
-      res = await fetch(`${resolvedDataSource.base}data/${row.county}/ruling-text/${row.ruling_id.slice(0, 2)}/${row.ruling_id}.json`);
+      res = await timedFetch(`${resolvedDataSource.base}data/${row.county}/ruling-text/${row.ruling_id.slice(0, 2)}/${row.ruling_id}.json`);
     } else {
-      res = await dataSession.fetch(url);
+      res = await dataSession.fetch(url, {}, timedFetch);
     }
     if (!res.ok) throw new Error(`Ruling text: HTTP ${res.status}`);
     const response = await res.json();
@@ -319,21 +317,100 @@ function buildShortId(row) {
 }
 
 function normalizeRow(row) {
-  return {
-    ...row,
-    judge: row.judge ?? row.judge_name ?? "",
-    status: inferredStatus(row),
-    _search: searchTextForRow(row),
-    _shortId: buildShortId(row),
-    _rowId: row.ruling_id || buildShortId(row),
-  };
+  // Summary objects are freshly decoded. Avoid keeping a second object for
+  // every ruling when all counties are selected.
+  row.judge = row.judge || row.judge_name || "";
+  row.status = inferredStatus(row);
+  row._shortId = buildShortId(row);
+  row._rowId = row.ruling_id || row._shortId;
+  if ("original_hearing_date" in row || "original_dept" in row) {
+    row._oldId = buildShortId({
+      ...row,
+      hearing_date: "original_hearing_date" in row ? row.original_hearing_date : row.hearing_date,
+      dept: "original_dept" in row ? row.original_dept : row.dept,
+    });
+  }
+  return row;
+}
+
+function indexCounty(rows) {
+  // Calendar sequence numbers restart in each source file. Keep unique short
+  // labels compact, and only suffix labels shared by distinct ruling IDs.
+  const owners = new Map();
+  const previousIds = new Set();
+  for (const row of rows) {
+    if (row.previous_version_id) previousIds.add(row.previous_version_id);
+    for (const key of [row._shortId, row._oldId]) {
+      if (!key) continue;
+      if (!owners.has(key)) owners.set(key, row.ruling_id);
+      else if (owners.get(key) !== row.ruling_id) owners.set(key, null);
+    }
+  }
+  const suffixes = new Set();
+  const collisions = new Set();
+  for (const row of rows) {
+    if (owners.get(row._shortId) === null) {
+      row._baseId = row._shortId;
+      row._shortId += "-" + row.ruling_id.slice(0, 8);
+      if (suffixes.has(row._shortId)) collisions.add(row._shortId);
+      suffixes.add(row._shortId);
+    }
+  }
+  for (const row of rows) {
+    if (collisions.has(row._shortId)) row._shortId = row._baseId + "-" + row.ruling_id;
+    row._isPreviousVersion = previousIds.has(rowKey(row));
+  }
 }
 
 function rebuildRows() {
   state.rows = [];
-  for (const rows of state.loadedCounties.values()) state.rows.push(...rows);
-  const previousIds = new Set(state.rows.map((row) => row.previous_version_id).filter(Boolean));
-  for (const row of state.rows) row._isPreviousVersion = previousIds.has(rowKey(row));
+  // Stable tie order regardless of the order in which indexes arrived.
+  for (const county of KNOWN_COUNTIES) {
+    const rows = state.loadedCounties.get(county.slug);
+    if (rows) for (const row of rows) state.rows.push(row);
+  }
+}
+
+let repaintTimer;
+function publishCounties() {
+  clearTimeout(repaintTimer);
+  repaintTimer = null;
+  rebuildRows();
+  applyFilters({ resetPage: false });
+  const load = selectedLoadState();
+  if (!state.pendingFocusId || load.loading || load.waiting) return;
+  const matches = rowsForId(state.pendingFocusId);
+  $("link-choices").replaceChildren();
+  if (matches.length === 1) {
+    openModal(matches[0]);
+  } else if (matches.length > 1) {
+    $("link-detail").textContent = `${matches.length} rulings share this short ID. Choose a ruling.`;
+    for (const row of matches) {
+      const choice = document.createElement("button");
+      choice.type = "button";
+      choice.className = "btn";
+      choice.textContent = [row.hearing_date, row.case_number, row.case_title, row.motion_type, row._shortId]
+        .filter(Boolean).join(" · ");
+      choice.addEventListener("click", () => openModal(row));
+      $("link-choices").append(choice);
+    }
+    $("link-message").hidden = false;
+  } else if (!load.failed) {
+    $("link-detail").textContent = load.total
+      ? "This ruling could not be found in the selected counties. Check the link or search by case number."
+      : "Choose the county for this ruling.";
+    $("link-message").hidden = false;
+  }
+}
+
+function countySettled() {
+  const load = selectedLoadState();
+  if (!load.loading) publishCounties();
+  else {
+    updateCountyLoadStatus(load);
+    // Coalesce bursts of county downloads while showing partial results.
+    if (!repaintTimer) repaintTimer = setTimeout(publishCounties, 180);
+  }
 }
 
 function startCountyLoad(slug) {
@@ -349,6 +426,7 @@ function startCountyLoad(slug) {
   const load = (async () => {
     try {
       const rows = (await fetchAndParse(county)).map(normalizeRow);
+      indexCounty(rows);
       if (state.selectedCounties.has(slug)) {
         state.loadedCounties.set(slug, rows);
         setCountyStatus(
@@ -365,8 +443,7 @@ function startCountyLoad(slug) {
     } finally {
       if (state.countyLoads.get(slug) === load) state.countyLoads.delete(slug);
       if (!state.selectedCounties.has(slug)) setCountyStatus(slug, "idle", "not loaded");
-      rebuildRows();
-      applyFilters();
+      countySettled();
     }
   })();
   state.countyLoads.set(slug, load);
@@ -393,31 +470,41 @@ function ensureCountiesLoaded({ retryErrors = false } = {}) {
     if (status === "error" && !retryErrors) continue;
     loads.push(startCountyLoad(slug));
   }
-  rebuildRows();
-  applyFilters();
+  publishCounties();
   return Promise.allSettled(loads);
 }
 
 // ============================================================ SEARCH (with wildcards)
 
-// Translate user input to a RegExp. Supports * (any sequence) and ? (single char).
-// Without wildcards: case-insensitive substring match (delegated to includes()).
+// Match literal segments in order. A star never has to backtrack through
+// the entire document, even for searches with many wildcards.
 function compileSearch(raw) {
-  if (!raw) return null;
-  const hasWildcard = /[*?]/.test(raw);
-  if (!hasWildcard) return { kind: "substr", needle: raw.toLowerCase() };
-  // Escape regex metacharacters, then re-introduce * and ?.
-  const re = raw
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*")
-    .replace(/\?/g, ".");
-  return { kind: "regex", re: new RegExp(re, "i") };
+  const needle = raw.toLowerCase();
+  if (!needle) return null;
+  if (!/[*?]/.test(needle)) return { needle };
+  return { parts: needle.split(/\*+/).filter(Boolean).map((s) =>
+    s.includes("?") ? new RegExp(s.replace(/[.+^$()|[\]{}\\]/g, "\\$&").replace(/\?/g, "."), "gsu") : s,
+  ) };
 }
 
 function matchesSearch(row, compiled) {
   if (!compiled) return true;
-  if (compiled.kind === "substr") return row._search.includes(compiled.needle);
-  return compiled.re.test(row._search);
+  // Browsing without a query doesn't need a lowercase copy of every index.
+  row._search ??= searchTextForRow(row);
+  if (compiled.needle) return row._search.includes(compiled.needle);
+  let offset = 0;
+  for (const part of compiled.parts) {
+    if (typeof part === "string") {
+      const position = row._search.indexOf(part, offset);
+      if (position < 0) return false;
+      offset = position + part.length;
+    } else {
+      part.lastIndex = offset;
+      if (!part.test(row._search)) return false;
+      offset = part.lastIndex;
+    }
+  }
+  return true;
 }
 
 // ============================================================ FILTER & SORT
@@ -442,14 +529,15 @@ function passesColumnFilters(row) {
   return true;
 }
 
-function applyFilters() {
+function applyFilters({ resetPage = true } = {}) {
   const { q, from, to } = state.filters;
   const compiled = compileSearch(q.trim());
 
   state.filtered = state.rows.filter((r) => {
     if (r._isPreviousVersion) return false;
-    if (from && (r.hearing_date || "") < from) return false;
-    if (to && (r.hearing_date || "") > to) return false;
+    if ((from || to) && !r.hearing_date) return false;
+    if (from && r.hearing_date < from) return false;
+    if (to && r.hearing_date > to) return false;
     if (!passesColumnFilters(r)) return false;
     return matchesSearch(r, compiled);
   });
@@ -474,7 +562,7 @@ function applyFilters() {
     return 0;
   });
 
-  state.page = 1;
+  if (resetPage) state.page = 1;
   render();
   renderActiveFilters();
   syncUrl();
@@ -562,7 +650,7 @@ function updateCountyLoadStatus(loadState) {
   if (active > 0) {
     bar.hidden = false;
     bar.classList.remove("error");
-    label.textContent = `Loading county data - ${finished} of ${loadState.total} ${countyWord} finished`;
+    label.textContent = state.checking ? "Checking browser…" : `Loading county data - ${finished} of ${loadState.total} ${countyWord} finished`;
     progress.hidden = false;
     progress.max = Math.max(1, loadState.total);
     progress.value = finished;
@@ -572,7 +660,10 @@ function updateCountyLoadStatus(loadState) {
   if (loadState.failed > 0) {
     bar.hidden = false;
     bar.classList.add("error");
-    label.textContent = `${loadState.failed} ${loadState.failed === 1 ? "county file" : "county files"} could not be loaded.`;
+    const failed = [...state.selectedCounties].filter((slug) => state.countyStatus.get(slug)?.status === "error");
+    const cause = state.countyStatus.get(failed[0])?.detail?.replace(/^error: /, "");
+    const names = failed.length <= 3 ? failed.map((slug) => COUNTY_LABEL[slug]).join(", ") : `${failed.length} county files`;
+    label.textContent = `Could not load ${names}. ${cause || ""}`;
     progress.hidden = true;
     retry.hidden = false;
     return;
@@ -585,14 +676,21 @@ function render() {
   const total = state.filtered.length;
   const loadState = selectedLoadState();
   const loadingSelected = loadState.loading + loadState.waiting > 0;
+  const directory = loadState.total === 0;
+  $("directory").hidden = !directory;
+  $("results-wrap").hidden = directory;
+  $("view-strip").hidden = directory;
+  $("result-bar").hidden = directory && !state.columnFilters.size;
+  $("cols-btn").disabled = directory || state.viewMode === "dossier";
+  $("results-wrap").classList.toggle("empty-results", !total);
   $("result-count").textContent =
     total === state.rows.length
       ? `${total.toLocaleString()} rulings`
       : `${total.toLocaleString()} of ${state.rows.length.toLocaleString()}`;
 
   const pageCount = Math.max(1, Math.ceil(total / state.pageSize));
-  if (state.page > pageCount) state.page = pageCount;
-  $("page-info").textContent = `page ${state.page} / ${pageCount}`;
+  if (!loadingSelected && state.page > pageCount) state.page = pageCount;
+  $("page-info").textContent = `page ${state.page} / ${loadingSelected ? "…" : pageCount}`;
   $("prev-page").disabled = state.page <= 1;
   $("next-page").disabled = state.page >= pageCount;
 
@@ -607,8 +705,10 @@ function render() {
   // Sort markers on the headers.
   for (const th of document.querySelectorAll("thead th.sortable")) {
     th.classList.remove("sort-asc", "sort-desc");
+    th.removeAttribute("aria-sort");
     if (th.dataset.col === state.sort.col) {
       th.classList.add(state.sort.dir === "asc" ? "sort-asc" : "sort-desc");
+      th.setAttribute("aria-sort", state.sort.dir === "asc" ? "ascending" : "descending");
     }
   }
 
@@ -641,10 +741,10 @@ function render() {
 function updateActionAvailability() {
   const exportBtn = $("export-btn");
   if (!exportBtn) return;
-  const hasRows = state.filtered.length > 0;
+  const hasRows = state.filtered.length > 0 && !selectedLoadState().loading;
   exportBtn.disabled = !hasRows;
   exportBtn.title = hasRows
-    ? "Download filtered view as CSV"
+    ? (selectedLoadState().failed ? "Download available results only. Some counties failed." : "Download filtered view as CSV")
     : "Load county data or adjust filters before exporting CSV";
 }
 
@@ -733,6 +833,7 @@ function renderRow(r, idx, pageIdx = idx) {
   const tr = document.createElement("tr");
   const par = pageIdx % 2 ? "rec-odd" : "rec-even";
   tr.className = `rec-main ${par}`;
+  tr.tabIndex = 0;
   tr.dataset.idx = String(idx);
   tr.dataset.id  = rowKey(r);
   if (rowKey(r) && rowKey(r) === state.selectedRowId) tr.classList.add("selected-row");
@@ -742,21 +843,24 @@ function renderRow(r, idx, pageIdx = idx) {
 
   appendCell(tr, r.dept || "", "col-dept");
   const judgeCell = appendCell(tr, r.judge || r.judge_name || "", "col-judge");
-  judgeCell.title = r.judge || r.judge_name || "";
-  appendCell(tr, r.hearing_date || "", "col-date");
+  judgeCell.title = r.judge ? [r.judge, r.judge_source].filter(Boolean).join(" · ") : "No named officer identified";
+  const hearingCell = appendCell(tr, r.hearing_date || "Undated", "col-date");
+  hearingCell.title = r.date_source || "";
   appendCell(tr, r.case_number || "", "col-case");
 
   const title = document.createElement("td");
   title.className = "col-title";
-  if (r.case_title) {
+  if (r.case_title && r.case_number) {
     const titleLink = document.createElement("span");
     titleLink.className = "case-title-link";
+    titleLink.tabIndex = 0;
+    titleLink.setAttribute("role", "button");
     titleLink.dataset.cn = r.case_number || "";
     titleLink.title = "See all loaded tentatives for this case";
     titleLink.textContent = r.case_title;
     title.appendChild(titleLink);
   } else {
-    title.textContent = r.case_number || "";
+    title.textContent = r.case_title || r.case_number || "";
   }
   title.title = r.case_title || r.case_number || "";
   tr.appendChild(title);
@@ -827,7 +931,7 @@ function renderRow(r, idx, pageIdx = idx) {
   }
   tr.appendChild(pdfCell);
 
-  appendCell(tr, r._shortId, "col-id");
+  appendCell(tr, r._shortId, "col-id").title = r._shortId;
 
   // Share/chain button.
   const shareCell = document.createElement("td");
@@ -950,12 +1054,14 @@ function renderDossier(slice, start, loadState) {
   const railHead = $("dossier-rail-head");
   const detail = $("dossier-detail");
   if (!rail || !detail) return;
-  if (!slice.length) {
+  if (!slice.length || loadState.loading || loadState.waiting || state.pendingFocusId) {
     rail.replaceChildren();
     if (railHead) railHead.textContent = "Current page";
     const empty = document.createElement("div");
     empty.className = "dossier-empty";
-    empty.appendChild(buildEmptyState(loadState));
+    if (state.pendingFocusId && !loadState.loading && !loadState.failed) {
+      empty.textContent = "Select a ruling to open its dossier.";
+    } else empty.appendChild(buildEmptyState(loadState));
     detail.replaceChildren(empty);
     return;
   }
@@ -970,12 +1076,14 @@ function renderDossier(slice, start, loadState) {
   for (const [i, row] of slice.entries()) {
     const div = document.createElement("div");
     div.className = "dossier-row";
+    div.tabIndex = 0;
+    div.setAttribute("role", "button");
     if (rowKey(row) === state.selectedRowId) div.classList.add("active");
     div.dataset.idx = String(start + i);
 
     const date = document.createElement("div");
     date.className = "dossier-row-date";
-    date.textContent = row.hearing_date || "";
+    date.textContent = row.hearing_date || "Undated";
     const dept = document.createElement("span");
     dept.textContent = row.dept ? `D${row.dept}` : (COUNTY_CODE[row.county] || "");
     date.append(document.createElement("br"), dept);
@@ -1050,9 +1158,9 @@ function renderDossierDetail(row) {
     row.case_number,
     COUNTY_LABEL[row.county] || row.county,
     row.dept ? `Dept ${row.dept}` : "",
-    row.judge || row.judge_name || "",
+    [row.judge, row.judge_source].filter(Boolean).join(" · "),
     row.division || "",
-    row.hearing_date || "",
+    [row.hearing_date, row.date_source].filter(Boolean).join(" · "),
     row._shortId || "",
   ].filter(Boolean);
 
@@ -1109,7 +1217,7 @@ function modalUrlFor(idOrRow, county = "") {
   const isRow = typeof idOrRow === "object" && idOrRow !== null;
   const id = isRow ? rowKey(idOrRow) : idOrRow;
   const rowCounty = isRow ? idOrRow.county : county;
-  const u = new URL(window.location.href);
+  const u = new URL(window.location.pathname, window.location.origin);
   u.searchParams.set("r", id);
   if (rowCounty) u.searchParams.set("counties", rowCounty);
   return u.toString();
@@ -1134,9 +1242,28 @@ function flashCopied(el, original) {
   }, 1200);
 }
 
+const returnFocus = new Map();
+function showDialog(id, close) {
+  const overlay = $(id);
+  if (overlay.classList.contains("open")) return;
+  returnFocus.set(id, document.activeElement);
+  overlay.classList.add("open");
+  overlay.scrollTop = 0;
+  $(close).focus({ preventScroll: true });
+}
+function hideDialog(id) {
+  const overlay = $(id);
+  if (!overlay.classList.contains("open")) return;
+  overlay.classList.remove("open");
+  returnFocus.get(id)?.focus({ preventScroll: true });
+  returnFocus.delete(id);
+}
+
 function openModal(rowOrIdx) {
   const r = typeof rowOrIdx === "number" ? state.filtered[rowOrIdx] : rowOrIdx;
   if (!r) return;
+  state.pendingFocusId = null;
+  $("link-message").hidden = true;
   state.selectedRowId = rowKey(r);
   markSelectedTableRow();
   $("modal-title").textContent = r.case_title || "(no case title)";
@@ -1146,9 +1273,9 @@ function openModal(rowOrIdx) {
     { label: r.case_number || "(no case #)" },
     { label: COUNTY_LABEL[r.county] || r.county },
     r.dept ? { label: `Dept ${r.dept}` } : null,
-    (r.judge || r.judge_name) ? { label: `Judge: ${r.judge || r.judge_name}` } : null,
+    r.judge ? { label: [r.judge, r.judge_source].filter(Boolean).join(" · ") } : null,
     r.division ? { label: r.division } : null,
-    r.hearing_date ? { label: r.hearing_date } : null,
+    { label: [r.hearing_date, r.date_source].filter(Boolean).join(" · ") || "Undated" },
     { label: r.status === "pending" ? "pending" : ((r.outcome || "other") + (r.conditional ? " (conditional)" : "")) },
     r.continued_to ? { label: `continued -> ${r.continued_to}` } : null,
   ].filter(Boolean);
@@ -1187,7 +1314,7 @@ function openModal(rowOrIdx) {
 
   $("modal-share").dataset.id = rowKey(r);
   $("modal-share").dataset.county = r.county || "";
-  $("overlay").classList.add("open");
+  showDialog("overlay", "modal-close");
   // Reflect open state in the URL so a refresh keeps the modal open.
   const u = new URL(window.location.href);
   if (state.viewMode === "dossier") u.searchParams.set("view", "dossier");
@@ -1208,7 +1335,13 @@ function openModal(rowOrIdx) {
 }
 
 function closeModal() {
-  $("overlay").classList.remove("open");
+  const wasOpen = $("overlay").classList.contains("open");
+  hideDialog("overlay");
+  if (wasOpen && state.viewMode === "dossier") {
+    const { slice, start } = currentPageRows();
+    renderDossier(slice, start, selectedLoadState());
+    syncUrl();
+  }
   const u = new URL(window.location.href);
   if (u.searchParams.has("r")) {
     u.searchParams.delete("r");
@@ -1216,16 +1349,28 @@ function closeModal() {
   }
 }
 
-function findRowById(id) {
-  if (!id) return null;
-  for (const r of state.rows) {
-    if (rowKey(r) === id || r._shortId === id) return r;
+function rowsForId(id) {
+  if (!id) return [];
+  if (/^[0-9a-f]{32}$/i.test(id)) {
+    const match = state.rows.find((r) => rowKey(r) === id.toLowerCase());
+    return match ? [match] : [];
   }
-  return null;
+  const matches = new Map();
+  for (const row of state.rows) {
+    if (row._shortId === id || row._baseId === id || row._oldId === id) {
+      matches.set(rowKey(row), row);
+    }
+  }
+  return [...matches.values()];
+}
+
+function findRowById(id) {
+  const matches = rowsForId(id);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 function closeCaseHistory() {
-  $("case-overlay")?.classList.remove("open");
+  hideDialog("case-overlay");
 }
 
 function openCaseHistory(caseNumber, currentRow) {
@@ -1236,7 +1381,7 @@ function openCaseHistory(caseNumber, currentRow) {
   if (!titleEl || !metaEl || !listEl) return;
 
   const matches = state.rows
-    .filter((row) => String(row.case_number || "") === String(caseNumber || ""))
+    .filter((row) => row.county === currentRow?.county && String(row.case_number || "") === String(caseNumber))
     .sort((a, b) => {
       const ad = `${a.hearing_date || ""} ${a.dept || ""}`;
       const bd = `${b.hearing_date || ""} ${b.dept || ""}`;
@@ -1265,13 +1410,15 @@ function openCaseHistory(caseNumber, currentRow) {
     for (const [i, row] of matches.entries()) {
       const item = document.createElement("div");
       item.className = "ch-row";
+      item.tabIndex = 0;
+      item.setAttribute("role", "button");
       if (currentRow && rowKey(row) === rowKey(currentRow)) item.classList.add("ch-current");
       item.dataset.idx = String(i);
       item.title = "Click to open this ruling";
 
       const date = document.createElement("div");
       date.className = "ch-date";
-      date.textContent = row.hearing_date || "";
+      date.textContent = row.hearing_date || "Undated";
 
       const county = document.createElement("div");
       county.className = "ch-county";
@@ -1305,7 +1452,7 @@ function openCaseHistory(caseNumber, currentRow) {
   }
 
   listEl.replaceChildren(fragment);
-  $("case-overlay")?.classList.add("open");
+  showDialog("case-overlay", "case-close");
 }
 
 // ============================================================ COLUMN FILTERS
@@ -1317,6 +1464,7 @@ let _openColFilter = null;
 function uniqueValuesFor(col) {
   const counts = new Map();
   for (const r of state.rows) {
+    if (r._isPreviousVersion) continue;
     const v = rowColumnValue(r, col);
     counts.set(v, (counts.get(v) || 0) + 1);
   }
@@ -1354,6 +1502,8 @@ function openColFilter(col, btn) {
       `<button class="cf-cancel">Cancel</button>` +
     `</div>`;
   pop.classList.add("open");
+  pop.querySelector(".cf-search").setAttribute("aria-label", `Search ${label.toLowerCase()} values`);
+  pop.querySelector(".cf-search").focus({ preventScroll: true });
 
   const pairs = uniqueValuesFor(col);
   const isHighCard = HIGH_CARDINALITY_FILTER_COLS.has(col);
@@ -1365,8 +1515,7 @@ function openColFilter(col, btn) {
   let search = "";
 
   if (isHighCard) {
-    setTimeout(() => pop.querySelector(".cf-search")?.focus(), 0);
-    pop.querySelector(".cf-search").placeholder = "Type to search titles...";
+    pop.querySelector(".cf-search").placeholder = col === "case_title" ? "Search titles…" : "Search motions…";
   }
 
   function setSortBtn() {
@@ -1411,13 +1560,13 @@ function openColFilter(col, btn) {
         `<span class="cf-label">(Select all${search || isHighCard ? " visible" : ""})</span>` +
       `</label>`;
     for (const p of view) {
-      const display = p.value === "" ? "(blank)" : p.value;
+      const display = p.value === "" ? (col === "judge" ? "No named officer identified" : "(blank)") : p.value;
       html +=
-        `<label class="cf-row" data-value="${esc(p.value)}">` +
+        `<div class="cf-row" data-value="${esc(p.value)}"><label>` +
           `<input type="checkbox"${selected.has(p.value) ? " checked" : ""}>` +
           `<span class="cf-label" title="${esc(p.value)}">${esc(display)}</span>` +
-          `<span class="cf-count">${p.count.toLocaleString()}</span>` +
-        `</label>`;
+          `<span class="cf-count">${p.count.toLocaleString()}</span></label>` +
+        `<button type="button" class="cf-only" aria-label="Only ${esc(display)}">Only</button></div>`;
     }
     listEl.innerHTML = html;
 
@@ -1429,6 +1578,11 @@ function openColFilter(col, btn) {
       renderList();
     });
     for (const row of listEl.querySelectorAll(".cf-row[data-value]")) {
+      row.querySelector(".cf-only").addEventListener("click", () => {
+        state.columnFilters.set(col, new Set([row.dataset.value]));
+        closeColFilter();
+        applyFilters();
+      });
       const cb = row.querySelector("input");
       cb.addEventListener("change", () => {
         const v = row.dataset.value;
@@ -1447,7 +1601,7 @@ function openColFilter(col, btn) {
   pop.querySelector(".cf-byn").addEventListener("click", () => { sortMode = "count"; renderList(); });
 
   pop.querySelector(".cf-apply").addEventListener("click", () => {
-    if (selected.size === pairs.length) {
+    if (selected.size === pairs.length && pairs.every((p) => selected.has(p.value))) {
       state.columnFilters.delete(col);
     } else if (selected.size === 0) {
       if (isHighCard) state.columnFilters.delete(col);
@@ -1558,6 +1712,21 @@ function buildColsMenu() {
 // ============================================================ COUNTIES PICKER
 
 function buildCountiesPicker() {
+  const directory = $("county-links");
+  directory.replaceChildren();
+  for (const county of KNOWN_COUNTIES) {
+    const link = document.createElement("a");
+    link.textContent = county.label;
+    link.href = `?counties=${county.slug}`;
+    link.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+      e.preventDefault();
+      $(`county-row-${county.slug}`).querySelector("input").click();
+      $("result-count").focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    });
+    directory.append(link);
+  }
   const list = $("counties-list");
   list.replaceChildren();
   for (const county of KNOWN_COUNTIES) {
@@ -1621,6 +1790,10 @@ function updateCountiesSummary() {
 }
 
 function refreshFromSelection() {
+  state.page = 1;
+  state.selectedRowId = "";
+  $("link-message").hidden = true;
+  if (!state.selectedCounties.size) state.pendingFocusId = null;
   updateCountiesSummary();
   void ensureCountiesLoaded();
 }
@@ -1645,7 +1818,7 @@ function exportCsv() {
   const cols = [
     "id", "county", "dept", "judge", "hearing_date", "case_number", "case_title",
     "motion_type", "outcome", "conditional", "continued_to",
-    "page_start", "page_end", "source_url",
+    "page_start", "page_end", "source_url", "ruling_id", "ruling_url", "judge_source", "date_source",
   ];
   const header = cols.map(csvCell).join(",");
   const lines = [header];
@@ -1665,6 +1838,10 @@ function exportCsv() {
       page_start: r.page_start,
       page_end: r.page_end,
       source_url: r.source_url,
+      ruling_id: r.ruling_id,
+      ruling_url: modalUrlFor(r),
+      judge_source: r.judge_source,
+      date_source: r.date_source,
     };
     lines.push(cols.map((c) => csvCell(out[c])).join(","));
   }
@@ -1703,8 +1880,13 @@ function syncUrl() {
     if (v) params.set(k, v);
   }
   for (const [col, set] of state.columnFilters) {
-    if (set instanceof Set && set.size > 0) {
-      params.set(`cf_${col}`, [...set].join("|"));
+    if (set instanceof Set) {
+      // Keep old links readable. Repeated values, blanks, literal pipes and
+      // an intentionally empty selection must round-trip independently.
+      const values = [...set];
+      if (!values.length || values.some((v) => !v || v.includes("|"))) {
+        params.set(`values_${col}`, JSON.stringify(values));
+      } else params.set(`cf_${col}`, values.join("|"));
     }
   }
   if (
@@ -1720,7 +1902,8 @@ function syncUrl() {
   if (state.selectedRowId) params.set("sel", state.selectedRowId);
   // Preserve ?r=<id> if a modal is open.
   const current = new URLSearchParams(window.location.search);
-  if (current.get("r")) params.set("r", current.get("r"));
+  if (state.pendingFocusId) params.set("r", state.pendingFocusId);
+  else if ($("overlay").classList.contains("open") && current.get("r")) params.set("r", current.get("r"));
   const qs = params.toString();
   const newUrl = qs ? `?${qs}` : window.location.pathname;
   window.history.replaceState(null, "", newUrl);
@@ -1728,7 +1911,7 @@ function syncUrl() {
 
 function addCountyFromShortId(id) {
   if (!id || state.selectedCounties.size > 0) return;
-  const code = String(id).split("-")[0];
+  const code = String(id).split("-")[0].toUpperCase();
   const slug = COUNTY_BY_CODE[code];
   if (slug) state.selectedCounties.add(slug);
 }
@@ -1739,11 +1922,19 @@ function readUrl() {
     if (params.has(k)) state.filters[k] = params.get(k);
   }
   for (const [name, value] of params) {
+    if (name.startsWith("values_") && Object.hasOwn(COL_FILTER_LABELS, name.slice(7))) {
+      try {
+        const values = JSON.parse(value);
+        if (Array.isArray(values) && values.every((v) => typeof v === "string")) {
+          state.columnFilters.set(name.slice(7), new Set(values));
+        }
+      } catch { /* ignore malformed filters */ }
+    }
     if (!name.startsWith("cf_")) continue;
     const col = name.slice(3);
     // Only restore filters for columns that actually support filtering; an
     // unknown cf_ param would otherwise match nothing and blank the table.
-    if (!value || !(col in COL_FILTER_LABELS)) continue;
+    if (!value || !Object.hasOwn(COL_FILTER_LABELS, col)) continue;
     state.columnFilters.set(col, new Set(value.split("|")));
   }
   const sort = params.get("sort");
@@ -1829,6 +2020,16 @@ function wire() {
     applyFilters();
   });
 
+  $("browse-counties").addEventListener("click", () => {
+    $("counties-none").click();
+    document.querySelector("#county-links a")?.focus({ preventScroll: true });
+  });
+  $("directory-all").addEventListener("click", () => $("counties-all").click());
+  $("link-dismiss").addEventListener("click", () => {
+    $("link-message").hidden = true;
+    state.pendingFocusId = null;
+    publishCounties();
+  });
   $("counties-all").addEventListener("click", () => {
     for (const c of KNOWN_COUNTIES) state.selectedCounties.add(c.slug);
     for (const cb of $("counties-list").querySelectorAll("input[type=checkbox]")) cb.checked = true;
@@ -1836,6 +2037,7 @@ function wire() {
   });
   $("counties-none").addEventListener("click", () => {
     state.selectedCounties.clear();
+    state.columnFilters.clear();
     for (const cb of $("counties-list").querySelectorAll("input[type=checkbox]")) cb.checked = false;
     refreshFromSelection();
   });
@@ -1867,6 +2069,7 @@ function wire() {
   });
 
   for (const th of document.querySelectorAll("thead th.sortable")) {
+    th.tabIndex = 0;
     th.addEventListener("click", (e) => {
       // Ignore clicks on the filter button; that opens the popup, not sort.
       if (e.target.closest(".col-filter-btn")) return;
@@ -1945,10 +2148,28 @@ function wire() {
     if (e.target === $("case-overlay")) closeCaseHistory();
   });
   document.addEventListener("keydown", (e) => {
+    if (e.defaultPrevented || document.querySelector('[aria-label="Human check"][aria-hidden="false"]')) return;
+    const dialog = document.querySelector(".overlay.open");
+    if (dialog && e.key === "Tab") {
+      const items = [...dialog.querySelectorAll('button, a[href], [tabindex="0"], summary')]
+        .filter((el) => el.getClientRects().length && !el.disabled);
+      const first = items[0], last = items.at(-1);
+      if (!dialog.contains(e.target) || e.target === (e.shiftKey ? first : last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first)?.focus();
+      }
+    }
+    if ((e.key === "Enter" || e.key === " ") &&
+        e.target.matches(".rec-main,.case-title-link,.ch-row,.dossier-row,th.sortable")) {
+      e.preventDefault();
+      e.target.click();
+    }
     if (e.key === "Escape") {
       if (_openColFilter) closeColFilter();
       else if ($("case-overlay").classList.contains("open")) closeCaseHistory();
-      else closeModal();
+      else if (dialog) closeModal();
+      else if ($("dl-menu").classList.contains("open")) $("dl-btn").click();
+      else if ($("cols-menu").classList.contains("open")) $("cols-btn").click();
     }
   });
   $("modal-share").addEventListener("click", async () => {
@@ -1962,8 +2183,16 @@ function wire() {
   });
 
   // Pager.
-  $("prev-page").addEventListener("click", () => { state.page--; render(); syncUrl(); });
-  $("next-page").addEventListener("click", () => { state.page++; render(); syncUrl(); });
+  function turnPage(step) {
+    state.page += step;
+    render();
+    syncUrl();
+    $("result-bar").scrollIntoView({ block: "start" });
+    $("dossier-rail").scrollTop = 0;
+    $("dossier-detail").scrollTop = 0;
+  }
+  $("prev-page").addEventListener("click", () => turnPage(-1));
+  $("next-page").addEventListener("click", () => turnPage(1));
   $("page-size").addEventListener("change", (e) => {
     state.pageSize = Number(e.target.value);
     state.page = 1;
@@ -2010,30 +2239,13 @@ function wire() {
     buildCountiesPicker();
     buildColsMenu();
     wire();
-    if (!LOCAL_HOSTS.has(window.location.hostname)) {
-      $("loading-msg").textContent = "Checking browser";
-      $("loading-detail").textContent = "";
-      await dataSession.ensure().catch((err) => console.warn(err));
-    }
     $("loading-banner").hidden = true;
     $("loading-banner").setAttribute("aria-busy", "false");
-    $("view-strip").hidden = false;
     $("toolbar").hidden = false;
-    $("result-bar").hidden = false;
-    $("results-wrap").hidden = false;
-    applyFilters();
-    if (state.selectedCounties.size > 0) {
-      await ensureCountiesLoaded();
-    }
-
-    // Honour ?r=<id>: open the modal for that ruling once data is loaded.
-    if (state.pendingFocusId) {
-      const r = findRowById(state.pendingFocusId);
-      if (r) openModal(r);
-      state.pendingFocusId = null;
-    }
+    await ensureCountiesLoaded();
   } catch (e) {
     console.error(e);
+    $("loading-banner").hidden = false;
     $("loading-msg").textContent = "The database viewer could not start";
     $("loading-detail").textContent = e.message || String(e);
     $("loading-banner").classList.add("err");

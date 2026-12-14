@@ -11,7 +11,7 @@
     />
     <title>California Tentative Decisions Database</title>
     <meta name="theme-color" content="#24211d" />
-    <link rel="stylesheet" href="styles.css?v=20260904-judge" />
+    <link rel="stylesheet" href="styles.css?v=20261214-directory" />
     <link rel="stylesheet" href="https://aimesy.github.io/themes/src/theme.css" />
     <link rel="stylesheet" href="https://aimesy.github.io/themes/src/theme-bar.css" />
     <link rel="stylesheet" href="https://aimesy.github.io/themes/src/bug-report.css" />
@@ -84,6 +84,7 @@
     </header>
 
     <section class="view-strip" id="view-strip" hidden>
+      <button type="button" id="browse-counties" class="btn">‹ Counties</button>
       <div class="view-tabs" role="tablist" aria-label="Tentatives view">
         <button type="button" class="view-tab active" id="view-table" data-view-mode="table" role="tab" aria-selected="true">Table</button>
         <button type="button" class="view-tab" id="view-dossier" data-view-mode="dossier" role="tab" aria-selected="false">Dossier</button>
@@ -92,9 +93,9 @@
     </section>
 
     <section class="toolbar" id="toolbar" hidden>
-      <span class="chip" title="Search case #, title, judge, motion, and text of rulings opened this visit. Wildcards: * (any sequence), ? (single char).">
+      <span class="chip" title="Search case #, title, judge, ruling ID, motion, disposition, opening lines and text of rulings opened this visit. Wildcards: * (any sequence), ? (single char).">
         <label class="chip-lbl" for="q">Search</label>
-        <input id="q" type="search" placeholder="case #, title, motion, opened text..." />
+        <input id="q" type="search" placeholder="case #, title, judge, motion…" />
       </span>
       <span class="chip">
         <label class="chip-lbl" for="from">From</label>
@@ -120,8 +121,22 @@
       </div>
     </section>
 
+    <section class="directory" id="directory" hidden aria-labelledby="directory-heading">
+      <header>
+        <h2 id="directory-heading">Choose a county</h2>
+        <button type="button" class="btn" id="directory-all">Load all counties</button>
+      </header>
+      <nav id="county-links" aria-label="County indexes"></nav>
+      <p>San Francisco family law is listed here. For general civil, housing, probate and asbestos rulings, see <a href="https://sfsc.amyc.us/">SFSC</a>.</p>
+    </section>
+
+    <section class="link-message" id="link-message" role="status" hidden>
+      <div><span id="link-detail"></span><div id="link-choices"></div></div>
+      <button class="btn" type="button" id="link-dismiss">Dismiss</button>
+    </section>
+
     <section class="result-bar" id="result-bar" hidden>
-      <span id="result-count" class="muted">-</span>
+      <span id="result-count" class="muted" tabindex="-1">-</span>
       <span id="active-filters" class="active-filters"></span>
     </section>
 
@@ -198,7 +213,7 @@
 
     <div class="col-filter-pop" id="col-filter-pop"></div>
 
-    <div class="overlay" id="overlay">
+    <div class="overlay" id="overlay" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <div class="modal">
         <button class="modal-close" id="modal-close" aria-label="Close">x</button>
         <h2 id="modal-title"></h2>
@@ -218,7 +233,7 @@
       </div>
     </div>
 
-    <div class="overlay case-overlay" id="case-overlay">
+    <div class="overlay case-overlay" id="case-overlay" role="dialog" aria-modal="true" aria-labelledby="case-title">
       <div class="modal case-modal">
         <button class="modal-close" id="case-close" aria-label="Close">x</button>
         <h2 id="case-title"></h2>
@@ -232,6 +247,6 @@
       &middot; Capture extension: <a href="downloads/tentatives-extension.zip" download>Chrome</a>, <a href="downloads/tentatives-extension-firefox.zip" download>Firefox</a>
     </footer>
 
-    <script type="module" src="app.js?v=20261003-ruling-text-1"></script>
+    <script type="module" src="app.js?v=20261214-directory"></script>
   </body>
 </html>

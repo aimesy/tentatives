@@ -96,12 +96,67 @@ def summary_row(row: dict, county: str) -> dict:
     return result
 
 
+CALENDAR_FILE = "_calendar.json"
+
+
+def calendar_digest(directory: Path) -> str | None:
+    path = directory / CALENDAR_FILE
+    return digest(path) if path.is_file() else None
+
+
+def apply_calendar(result: dict, row: dict, calendars: dict) -> None:
+    """Allow only the approved index fields, bound to both source and ruling."""
+    source = str(row.get("source_sha256") or "")
+    fields = calendars.get(source, {}).get(row["ruling_id"], {})
+    if not fields:
+        return
+    if fields.get("judge") and not (result.get("judge") or result.get("judge_name")):
+        judge = fields["judge"]
+        basis = fields["judge_source"]
+        if not (0 < len(judge) <= 80 and 0 < len(basis) <= 64) or "\n" in judge + basis:
+            raise ValueError("invalid calendar officer")
+        result.update(judge=judge, judge_source=basis)
+    if "hearing_date" in fields:
+        day = fields["hearing_date"]
+        if day is not None:
+            day = date.fromisoformat(day).isoformat()
+        source_label = fields["date_source"]
+        if source_label not in {"Calendar heading", "Undated calendar"}:
+            raise ValueError("invalid calendar date source")
+        if day != str(result.get("hearing_date")):
+            result["original_hearing_date"] = result.get("hearing_date")
+            result.update(hearing_date=day, date_source=source_label)
+    if "dept" in fields and fields["dept"] != result.get("dept"):
+        if not re.fullmatch(r"(?:SM Dept )?\d{1,4}", fields["dept"]):
+            raise ValueError("invalid calendar department")
+        result["original_dept"] = result.get("dept")
+        result["dept"] = fields["dept"]
+
+
+def calendar_for_rows(directory: Path, rows: list[dict], *, refresh_calendar: bool = False) -> dict:
+    """Share the same private observations between derived PDFs and the index."""
+    calendar_path = directory / CALENDAR_FILE
+    calendars = json.loads(calendar_path.read_bytes()) if calendar_path.exists() else {}
+    archive = directory.parent.parent / "archive" / directory.name
+    # Daily harvests have the county sources. The lightweight deploy only
+    # has data/ and can rebuild against the same private observations.
+    if archive.is_dir():
+        from ingest.viewer_metadata import refresh
+
+        calendars = refresh(archive, rows, calendars, force=refresh_calendar)
+        if calendars or calendar_path.exists():
+            write(calendar_path, calendars)
+    return calendars
+
+
 def ready(source: Path, *, verify_outputs: bool = True) -> bool:
     manifest_path = source.parent / "_viewer.json"
     if not manifest_path.exists():
         return False
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("version") != VERSION or manifest.get("source_sha256") != county_digest(source.parent):
+        return False
+    if manifest.get("calendar_sha256") != calendar_digest(source.parent):
         return False
     for relative, expected in manifest.get("outputs", {}).items():
         path = source.parent / relative
@@ -112,20 +167,24 @@ def ready(source: Path, *, verify_outputs: bool = True) -> bool:
     return "summary.json" in manifest.get("outputs", {})
 
 
-def build_county(source: Path) -> int:
+def build_county(source: Path, *, refresh_calendar: bool = False) -> int:
     county = source.parent.name
     if not COUNTY.fullmatch(county):
         raise ValueError(f"invalid county directory: {county}")
-    if ready(source):
+    if not refresh_calendar and ready(source):
         return 0
-    table = read_county_table(source.parent)
+    rows = read_county_table(source.parent).to_pylist()
+    calendars = calendar_for_rows(source.parent, rows, refresh_calendar=refresh_calendar)
+    calendar_path = source.parent / CALENDAR_FILE
     summaries = []
     records: dict[str, dict] = {}
-    for row in table.to_pylist():
+    for row in rows:
         ruling_id = str(row.get("ruling_id") or "")
         if not ID.fullmatch(ruling_id):
             raise ValueError(f"invalid ruling_id in {county}")
-        summaries.append(summary_row(row, county))
+        summary = summary_row(row, county)
+        apply_calendar(summary, row, calendars)
+        summaries.append(summary)
         record = {
             "ruling_id": ruling_id, "county": county,
             "case_title": row.get("case_title") or "", "motion_type": row.get("motion_type") or "",
@@ -146,6 +205,7 @@ def build_county(source: Path) -> int:
     write(source.parent / "_viewer.json", {
         "version": VERSION, "visibility": "non-public:private",
         "source_sha256": county_digest(source.parent), "rows": len(summaries), "outputs": outputs,
+        **({"calendar_sha256": calendar_digest(source.parent)} if calendar_path.exists() else {}),
     })
     return len(summaries)
 
@@ -155,7 +215,10 @@ def main(argv=None) -> int:
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
     parser.add_argument("--county")
     parser.add_argument("--check", action="store_true", help="Verify every source has matching, complete viewer outputs")
+    parser.add_argument("--refresh-calendar", action="store_true", help="Recheck materialized source headings")
     args = parser.parse_args(argv)
+    if args.check and args.refresh_calendar:
+        parser.error("--check cannot update calendars")
     if args.county and not COUNTY.fullmatch(args.county):
         parser.error("invalid county slug")
     sources = sorted(args.data_dir.glob(f"{args.county or '*'}/rulings.parquet"))
@@ -166,7 +229,7 @@ def main(argv=None) -> int:
             if not ready(source):
                 raise RuntimeError(f"missing or stale viewer data for {source.parent.name}")
         else:
-            count = build_county(source)
+            count = build_county(source, refresh_calendar=args.refresh_calendar)
             print(f"{source.parent.name}: {count} viewer records refreshed" if count else f"{source.parent.name}: viewer data current")
     print(f"Verified viewer data for {len(sources)} counties")
     return 0
