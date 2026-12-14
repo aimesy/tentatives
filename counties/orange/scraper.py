@@ -113,7 +113,7 @@ CASE_NUMBER_RE = re.compile(rf"(?P<num>{_CASE_NUMBER_INNER})")
 
 # Header bits.
 HEADER_DEPT_RE = re.compile(
-    r"(?:DEPT|DEPARTMENT)\s+(?P<dept>[A-Z]{1,3}\d{1,3})\b",
+    r"(?:DEPT\.?|DEPARTMENT)\s+(?P<dept>[A-Z]{1,3}\d{1,3})\b",
     re.IGNORECASE,
 )
 HEADER_DATE_RE = re.compile(
@@ -184,6 +184,9 @@ def _coerce_header_date(d_str: str) -> date | None:
 
 
 def _parse_date(text: str) -> date | None:
+    # The N15 heading sometimes separates the day and comma with a space.
+    text = re.sub(r"(?i)Hearing Date and Time:", "Hearing Date:", text)
+    text = re.sub(r"(?<=\d)[ \t]+,(?= +\d{4}\b)", ",", text)
     # Prefer an explicit "Date:" / labeled hearing date (m1/m2) over a bare
     # "Month D, YYYY" (m3), which can be a stray date elsewhere in the header.
     bare: date | None = None
@@ -390,6 +393,8 @@ def _looks_like_title_continuation(line: str, title_parts: list[str]) -> bool:
         return False
     if CASE_NUMBER_RE.search(s):
         return False
+    if re.match(r"^(?:Before the [Cc]ourt|Matter will be)\b", s):
+        return False
     if re.match(
         r"^(?:The|Plaintiff|Defendant|Petitioner|Respondent|Applicant|Counsel|Court|This|Motion|Demurrer|Application)\b",
         s,
@@ -398,7 +403,7 @@ def _looks_like_title_continuation(line: str, title_parts: list[str]) -> bool:
         return False
     joined_title = " ".join(title_parts)
     needs_opponent = bool(re.search(r"(?:\bv\.|\bvs\.?|\bversus)\s*$", joined_title, re.IGNORECASE))
-    if s.endswith(".") and title_parts and not needs_opponent:
+    if s.endswith(".") and title_parts and not needs_opponent and not re.search(r"\b(?:vs?|Inc|Corp|Co)\.$", s, re.I):
         return False
     return True
 
@@ -424,6 +429,25 @@ TITLE_ONLY_DISPOSITION_RE = re.compile(
 )
 
 
+def _narrow_caption(parts: list[str], body: str) -> str:
+    """Rejoin a split word in the caption label, keeping the PDF text intact."""
+    title = parts[0]
+    for part in parts[1:]:
+        left = re.search(r"([A-Za-z]{4,})$", title)
+        right = re.match(r"([A-Za-z]{1,4})\b", part)
+        if left and right:
+            word = left[1] + right[1]
+            # A second, unbroken occurrence in the opinion confirms the join.
+            # Short off-calendar notices can end a company name in "ati/on,".
+            if re.search(rf"\b{re.escape(word)}\b", body, re.I) or (
+                left[1].endswith("ati") and part.startswith("on,")
+            ):
+                title += part
+                continue
+        title += " " + part
+    return " ".join(title.split()).strip(" ;,")
+
+
 def _parse_title_only_rows(
     plain: str,
     meta: _DocMeta,
@@ -435,13 +459,22 @@ def _parse_title_only_rows(
         m for m in TITLE_ONLY_ROW_RE.finditer(plain)
         if m.group("rest").strip()
     ]
+    # In narrow caption columns, the party names wrap over short lines.
+    # Require a caption before the opinion so citations cannot split it.
+    narrow = re.search(r"(?im)^# Case\s*\nName\s*\nTentative\s*$", plain)
+    if narrow:
+        matches = [
+            m for m in matches
+            if re.match(r"(?:[^\n]{1,28}\n){0,7}[^\n]{0,23}\bvs?\.",
+                        plain[m.start("rest"):], re.I)
+        ]
     if not matches:
         return []
 
     rulings: list[Ruling] = []
     for pos, match in enumerate(matches):
         row_index = int(match.group("idx"))
-        row_start = match.start()
+        row_start = match.start("idx")
         row_end = matches[pos + 1].start() if pos + 1 < len(matches) else len(plain)
         row_text = plain[row_start:row_end].strip()
         lines = [line.strip() for line in row_text.splitlines()]
@@ -479,6 +512,9 @@ def _parse_title_only_rows(
         ruling_id = hashlib.sha256(
             f"{source_sha256}:title-only:{row_index}:{case_title}".encode("utf-8")
         ).hexdigest()[:32]
+        # Keep the stable ID derived from the original printed fragments.
+        if narrow and title_parts:
+            case_title = _narrow_caption(title_parts, body)
 
         rulings.append(
             Ruling(

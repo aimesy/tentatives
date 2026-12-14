@@ -17,15 +17,39 @@ def test_live_uses_calendar_days_and_distinct_permanent_ids(tmp_path, monkeypatc
     data = tmp_path / "example"
     data.mkdir()
     rec = {"ruling_id": "a", "source_sha256": "source", "hearing_date": "1990-01-01"}
-    pq.write_table(pa.Table.from_pylist([rec, rec]), data / "rulings.parquet")
+    pending = dict(rec, full_text="Calendar notes are not yet available. Check back for updated notes.")
+    pq.write_table(pa.Table.from_pylist([pending, pending]), data / "rulings.parquet")
     pq.write_table(pa.Table.from_pylist([
-        dict(rec, ruling_id="b", hearing_date="2099-01-01"),
-        dict(rec, ruling_id="c", hearing_date="2025-04-09"),
+        dict(rec, ruling_id="b", hearing_date="2099-01-01", outcome_text="No tentative ruling."),
+        dict(rec, ruling_id="c", hearing_date="2025-04-09", outcome_text="Motion granted."),
     ]), data / "rulings-002.parquet")
     calendar = {"source": {"a": {"hearing_date": "2025-04-03"}, "b": {"hearing_date": None}}}
     (data / "_calendar.json").write_text(json.dumps(calendar))
     stats = module.live_stats()
     assert stats["rulings"] == 3
+    assert stats["pending"] == stats["no_tentative"] == stats["published"] == 1
+    rendered = module.render_live_table(stats)
+    # amyc.us reads the figure by this exact label.
+    assert "| Parsed rulings | 1 |" in rendered
+    assert "| Explicit no-tentative notices | 1 |" in rendered
+    assert "| Pending calendar notices | 1 |" in rendered
+    assert "| Total viewer records | 3 |" in rendered
     assert stats["source_documents"] == 1 and stats["parsed_counties"] == 1
     assert stats["first_hearing_date"] == "2025-04-03"
     assert stats["latest_hearing_date"] == "2025-04-09"
+
+
+def test_no_tentative_is_an_explicit_disposition():
+    from ingest.build_viewer_data import record_status, summary_row
+
+    for text in ("No tentative ruling. Appearances requested.",
+                 "There is no written tentative ruling at this time.",
+                 "Adjudication\nThere is no written tentative ruling.",
+                 "NO TENTATIVE.", "No tentative ruling will issue."):
+        item = summary_row({"outcome_text": text}, "example")
+        assert item["status"] == "no_tentative" and item["outcome_text"] == " ".join(text.split())
+    for text in ("If no tentative ruling is posted, appear.",
+                 "No tentative ruling was posted last week. Motion granted.",
+                 "The motion is denied. There is no tentative ruling on costs.",
+                 "The court has no ruling on fees."):
+        assert record_status({"outcome_text": text}) == "published"

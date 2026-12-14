@@ -1660,6 +1660,7 @@ tbody td a:hover { text-decoration: underline; }
   text-decoration: none;
   font: 600 0.83rem/1.2 var(--font-sans);
 }
+#county-links a.county-match { background: var(--row-hover); text-decoration: underline; }
 #county-links a::after { content: "›"; font: 1rem/1 var(--font-mono); }
 #county-links a:is(:hover,:focus-visible) { color: var(--ink); background: var(--row-hover); text-decoration: underline; }
 .directory p {
@@ -1791,3 +1792,15 @@ td.col-id, .modal-footer .ruling-id { overflow-wrap: anywhere; white-space: norm
 }
 .judge-link:focus-visible { outline-offset: -1px; }
 #modal-disposition[hidden], #modal-outcome[hidden] { display: none; }
+
+.hearing-links {
+  display: grid;
+  gap: 6px;
+  margin: 10px 0;
+}
+.hearing-links .btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 0;
+  text-align: left;
+}

@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const site = path.resolve(__dirname, "../site");
 const origin = "http://localhost/";
 const manifest = [
-  { slug: "alpha", label: "Alpha", code: "A" },
+  { slug: "alpha", label: "Alpha UFC", code: "A" },
   { slug: "beta", label: "Beta", code: "B" },
 ];
 const records = Object.fromEntries(manifest.map(({ slug }, k) => [slug, Array.from({ length: 120 }, (_, i) => ({
@@ -20,6 +20,13 @@ const records = Object.fromEntries(manifest.map(({ slug }, k) => [slug, Array.fr
   outcome: "other", body_text: "An opening line.",
 }))]));
 const target = records.alpha[1];
+const notice = records.beta[110], published = records.beta[111];
+notice.status = "pending";
+notice.case_number = published.case_number;
+records.beta[113].case_number = notice.case_number;
+records.beta[113].status = "no_tentative";
+records.beta[112].case_number = notice.case_number;
+records.beta[112].dept = "9";
 const retired = { ruling_id: "a".repeat(32), hearing_date: "2026-04-01", dept: "5", ruling_index: 2 };
 records.alpha[2].former_links = [retired];
 records.alpha[3].former_links = [retired];
@@ -138,6 +145,16 @@ async function test(browser) {
   await go("?counties=alpha&r=missing");
   await visible("#link-message");
   assert.equal(await page.locator("#overlay.open").count(), 0);
+  await go("?counties=beta&r=" + notice.ruling_id);
+  await visible("#overlay.open");
+  assert.match(await page.innerText("#stats"), /118 published · 1 no tentative · 1 pending/);
+  const match = page.locator("#modal-previous-versions [data-hearing-record]");
+  assert.equal(await match.count(), 1);
+  assert.equal(await match.getAttribute("data-hearing-record"), published.ruling_id);
+  await match.click();
+  await page.waitForFunction((rid) => new URL(location.href).searchParams.get("r") === rid, published.ruling_id);
+  await page.waitForFunction(() => document.querySelector("#modal-full").textContent === "Complete EX-211");
+  assert.equal(await page.locator(".hearing-links").count(), 0);
   const before = texts.length;
   await go("?counties=all&view=dossier&r=" + target.ruling_id);
   await page.waitForFunction(() => document.querySelector("#modal-full").textContent === "Complete EX-101");
@@ -158,6 +175,14 @@ async function test(browser) {
   assert.equal(await page.locator(".rec-main .col-county").first().textContent(), "Beta");
   await page.click("#browse-counties");
   await visible("#directory");
+  await page.locator("#q").fill("Alpha UFC");
+  await visible("#county-links a.county-match");
+  assert.equal(await page.locator("#county-links .county-match").getAttribute("href"),
+    "?counties=alpha&q=Alpha+UFC");
+  await go("?counties=alpha-ufc&q=Alpha+UFC");
+  await visible("#results-body .rec-main");
+  assert.equal(await page.locator(".rec-main .col-county").first().textContent(), "Alpha UFC");
+  assert.match(await page.innerText("#result-count"), /120 rulings/);
   assert.deepEqual(errors, []);
   await page.close();
 }

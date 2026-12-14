@@ -226,7 +226,8 @@ TENTATIVE_RULING_ANCHOR_RE = re.compile(
 CASE_NUMBER_LINE_RE = re.compile(
     r"^\s*(?:(?P<idx>\d{1,3})(?:\.\s*|\s+))?"
     r"(?P<time>\d{1,2}:\d{2}\s*[AP]M)?\s*"
-    r"CASE\s+NUMBER:\s+(?P<case_number>[A-Z]{1,4}\d{2,4}-?\d{2,8})\s*$",
+    r"CASE\s+NUMBER:\s+(?P<case_number>[A-Z]{1,4}\d{2,4}-?\d{2,8}|\d{2}CV\d{5})"
+    r"(?P<civil>[ \t]+CIVIL)?[ \t]*$",
     re.MULTILINE | re.IGNORECASE,
 )
 
@@ -400,7 +401,9 @@ def _strip_page_artifacts(page_texts: list[str]) -> list[str]:
                     if HEADER_FIRST_RE.search(line):
                         header_lines_seen = 1
                         continue
-                    if 0 < header_lines_seen < 5:
+                    if CASE_NUMBER_LINE_RE.match(line):
+                        in_header = False
+                    elif 0 < header_lines_seen < 5:
                         header_lines_seen += 1
                         continue
                     if header_lines_seen >= 5:
@@ -460,8 +463,22 @@ def parse(
                 break
         return page
 
-    # Find all anchors. Each one is the *TENTATIVE RULING:* line.
-    anchors = [m for m in TENTATIVE_RULING_ANCHOR_RE.finditer(plain)]
+    anchors = list(TENTATIVE_RULING_ANCHOR_RE.finditer(plain))
+    # Some civil withdrawal notices go directly from FILED BY to the
+    # court's order. Use a zero-width boundary so no text is added.
+    cases = list(CASE_NUMBER_LINE_RE.finditer(plain))
+    for i, case in enumerate(cases):
+        if not case["civil"]:
+            continue
+        end = cases[i + 1].start() if i + 1 < len(cases) else len(plain)
+        if TENTATIVE_RULING_ANCHOR_RE.search(plain, case.end(), end):
+            continue
+        filed = FILED_BY_RE.search(plain, case.end(), end)
+        if filed and CASE_NAME_RE.search(plain, case.end(), filed.start()):
+            order = plain[filed.end():end]
+            if re.search(r"removed\s+from\s+the\s+Court['’]s\s+calendar\b", order, re.I):
+                anchors.append(re.compile("").match(plain, filed.end()))
+    anchors.sort(key=lambda m: m.start())
     if not anchors:
         return []
 
@@ -528,6 +545,7 @@ def parse(
         outcome, conditional, continued_to = _classify(disposition_text)
 
         case_header_start = region_start + case_match.start()
+        case_header_start += len(case_match[0]) - len(case_match[0].lstrip())
         page_start = page_for_offset(case_header_start)
         trimmed_end = disposition_start + len(plain[disposition_start:disposition_end].rstrip())
         page_end = max(page_start, page_for_offset(max(case_header_start, trimmed_end - 1)))

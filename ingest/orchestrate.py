@@ -72,11 +72,12 @@ def _key_text(value: object) -> str:
 
 def ruling_logical_key(row: dict) -> tuple[str, str, str, str, str]:
     """Stable duplicate key for recaptured HTML pages with changed chrome."""
-    if row.get("county") == "santa-clara":
-        # In Santa Clara body_text holds the officer's name. Two decisions
-        # can have the same case, day, officer and motion but different text.
+    if row.get("county") == "santa-clara" or row.get("style") == "san-bernardino-caption":
+        # In Santa Clara body_text holds the officer's name. Some San
+        # Bernardino calendars provide captions without docket numbers.
+        # Two cases can therefore share all the short metadata fields.
         compact = "".join(str(row.get("full_text") or "").split())
-        return ("santa-clara", _key_text(row.get("case_number")).upper(),
+        return (row["county"], _key_text(row.get("case_number")).upper(),
                 _key_text(row.get("hearing_date")), _key_text(row.get("dept")),
                 hashlib.sha256(compact.encode()).hexdigest())
     return (

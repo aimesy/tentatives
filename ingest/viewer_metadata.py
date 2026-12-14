@@ -21,7 +21,7 @@ from counties.simple_parser import MONTH_RE, WEEKDAY_RE, clean_lines, html_to_te
 
 LOG = logging.getLogger(__name__)
 PDF_COUNTIES = {
-    "butte", "calaveras", "contra-costa", "marin", "merced", "nevada", "orange", "placer",
+    "butte", "calaveras", "contra-costa", "marin", "merced", "napa", "nevada", "orange", "placer",
     "plumas", "riverside", "san-benito", "san-bernardino", "san-luis-obispo",
     "san-mateo", "santa-clara", "solano", "tulare", "tuolumne",
 }
@@ -308,7 +308,7 @@ def case_heading(county: str, row: dict) -> dict:
     elif county == "marin":
         m = re.search(r"(?im)^\s*P?RESIDING:\s*(?:HON\.\s+)?([^\n]+)", head)
     elif county == "ventura":
-        m = re.search(r"(?im)^(?:BEFORE THE HONORABLE|Judge|Hon\.) (.+?)(?:; Dept\. ([\w-]+))?[ \t]*$", head)
+        m = re.search(r"(?im)^(?:BEFORE THE HONORABLE|Judge|Hon\.) (.+?)(?:[;,] Dep(?:t\.?|artment) *([\w-]+))?[ \t]*$", head)
         if m and m[2]:
             if normalized_dept(m[2]) != normalized_dept(row.get("dept")):
                 return {}
@@ -392,9 +392,56 @@ def pdf_heading(county: str, dept: str, head: str) -> dict:
     return official(m[1]) if m else {}
 
 
+NAPA_SECTION = re.compile(
+    r"(?m)^(?:[A-Z &]+ CALENDAR|FAMILY LAW)\b[ \t]*(?:[-–—][ \t]*)?(?P<heading>[^\n]*)"
+)
+
+
+def napa_sections(rows: list[dict], text: str) -> dict:
+    """Bind each caption to the latest printed calendar section in this PDF."""
+    pages = text.split("\f")
+    offsets = [0]
+    for page in pages:
+        offsets.append(offsets[-1] + len(page) + 1)
+    blocks = list(NAPA_SECTION.finditer(text))
+    results = {}
+    for row in rows:
+        page = row.get("page_start") or 1
+        if not 1 <= page <= len(pages):
+            continue
+        caption = unicodedata.normalize("NFKC", str(row.get("full_text") or "")).strip()[:105]
+        case = str(row.get("case_number") or "")
+        if not caption or not case:
+            continue
+        # The caption can wrap, including across a page boundary.
+        start, end = offsets[page - 1], offsets[page]
+        prefix = text[start:end + len(caption)].replace("\f", "\n\n")
+        if case not in caption or prefix.count(caption) != 1:
+            continue
+        pos = start + prefix.index(caption)
+        if pos >= end:
+            continue
+        last = next((block for block in reversed(blocks) if block.start() < pos), None)
+        if not last:
+            continue
+        header = re.match(r"(?i)((?:Hon\.|Judge|Commissioner)\s+[^,\n]{2,55}),\s*Dept\.?\s+(\w+)\b", last["heading"])
+        if not header:
+            continue
+        name = re.sub(r"\bTem\.", "Tem", header[1])
+        name = re.sub(r"(?<=\b[A-Z]\.)(?=[A-Z]\.)", " ", name)
+        fields = official(name)
+        if fields and not row.get("dept"):
+            fields["dept"] = header[2]
+        if fields and (not row.get("dept") or str(row["dept"]) == header[2]):
+            results[row["ruling_id"]] = fields
+    return results
+
+
 def source_metadata(county: str, rows: list[dict], text: str) -> dict:
     """Return positive observations only, keyed by the permanent ruling IDs."""
     text = unicodedata.normalize("NFKC", text)
+    if county == "napa":
+        return napa_sections(rows, text)
     if county == "sonoma":
         head = SONOMA_CASE.split(text, maxsplit=1)[0].split("Was this helpful?")[0]
     elif county == "stanislaus":
@@ -478,7 +525,10 @@ def source_heading(county: str, archive: Path, sha: str) -> str | None:
     if ocr.is_file():
         data = ocr.read_bytes()
     try:
-        return clean_lines(pypdf.PdfReader(io.BytesIO(data)).pages[0].extract_text() or "")
+        reader = pypdf.PdfReader(io.BytesIO(data))
+        if county == "napa":
+            return "\f".join(clean_lines(page.extract_text() or "") for page in reader.pages)
+        return clean_lines(reader.pages[0].extract_text() or "")
     except Exception:
         # A malformed calendar must not prevent the ruling itself appearing.
         LOG.warning("Could not read the calendar heading in %s for %s", county, sha)

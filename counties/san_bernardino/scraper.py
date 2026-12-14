@@ -58,7 +58,7 @@ CASE_NUMBER_PATTERN = r"(?:CIV[A-Z]{2}\s*\d{7}|LLT(?:SB|RS)\s*\d{7})"
 CASE_NUMBER_RE = re.compile(rf"\b(?P<num>{CASE_NUMBER_PATTERN})\b", re.IGNORECASE)
 LIST_HEADER_RE = re.compile(
     r"^\s*(?P<idx>\d{1,3})\.\s+(?P<title>.+?),?\s+"
-    rf"(?:Case\s+No\.?\s+)?(?P<num>{CASE_NUMBER_PATTERN})(?:\s*\([^)]*\))?\s*$",
+    rf"(?:Case\s+No\.?\s+)?(?P<num>{CASE_NUMBER_PATTERN}|CIV\d{{7}})(?:\s*\([^)]*\))?\s*$",
     re.IGNORECASE | re.MULTILINE,
 )
 CASE_TABLE_ITEM_RE = re.compile(r"^\s*(?P<idx>\d{1,3})\.\s*$\s*^\s*CASE\s+NUMBER\s*$", re.IGNORECASE | re.MULTILINE)
@@ -122,6 +122,17 @@ def _parse_long_date(text: str) -> date | None:
             return date(int(m.group("year")), month, int(m.group("day")))
         except ValueError:
             continue
+    return None
+
+
+def _calendar_date(text: str) -> date | None:
+    printed = re.search(r"(?i)TENTATIVE RULINGS? +(\d{1,2})-(\d{1,2})-(\d{2})\b", text[:220])
+    if printed:
+        month, day, year = map(int, printed.groups())
+        try:
+            return date(2000 + year, month, day)
+        except ValueError:
+            return None
     return None
 
 
@@ -280,7 +291,7 @@ def _parse_list_style(
         return []
     rulings: list[Ruling] = []
     for i, header in enumerate(headers):
-        start = header.start()
+        start = header.start("idx")
         end = headers[i + 1].start() if i + 1 < len(headers) else len(plain)
         section = plain[header.end():end]
         lines = [line.strip() for line in section.splitlines() if line.strip()]
@@ -611,6 +622,52 @@ def _parse_formal_style(
     ]
 
 
+# In the caption-only calendars, the two parties and the "v." typically
+# occupy three consecutive lines. Require a court field immediately after
+# the caption. A citation in the middle of an opinion is not a new case.
+CAPTION_RE = re.compile(
+    r"^[ \t]*(?:(?P<docket>CIV[A-Z]{2}\d{0,7})[ \t]*\n[ \t]*)?"
+    r"(?P<title>[A-Z][^\n]{1,100}?\s+(?:v\.|vs\.?)\s+\S[^\n]{0,104}"
+    r"(?:\n[ \t]*(?!Motion|Movant|(?:RELEVANT )?PROCEDURAL|CIV[A-Z]{2}|_)\S[^\n]{0,69})?)"
+    r"\n\s*(?:(?P<tail>CIV[A-Z]{2}\d{6,7}[a-z]?)\s+)?"
+    r"(?:_{5,}\s+)?"
+    r"(?=Motion(?:s|\(s\))?:|(?:RELEVANT )?PROCEDURAL/FACTUAL BACKGROUND|"
+    r"TENTATIVE RULING(?:\(S\))?:?|Meet and Confer\b)",
+    re.I | re.M,
+)
+
+
+def _caption_rows(
+    plain: str, offsets: list[int], hearing_date: date, dept: str | None,
+    source_sha256: str, source_url: str,
+) -> list[Ruling]:
+    if not dept or not re.search(r"(?i)\bTENTATIVE RULING", plain[:220]):
+        return []
+    matches = list(CAPTION_RE.finditer(plain))
+    rows = []
+    for i, match in enumerate(matches):
+        start = match.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(plain)
+        repeated = re.search(r"(?im)^ *TENTATIVE RULINGS? +(?:FOR +)?\d{1,2}-\d{1,2}-\d{2}\b",
+                             plain[match.end():end])
+        if repeated:
+            end = match.end() + repeated.start()
+        section = plain[start:end].rstrip()
+        body = plain[match.end():end].strip()
+        if not body:
+            continue
+        motion = re.match(r"(?i)Motions?(?:\(s\))?:[ \t]*(.+)", body)
+        number = match["docket"] or match["tail"] or ""
+        rows.append(_make_ruling(
+            index=i + 1, case_number=number if re.search(r"\d", number) else "",
+            case_title=match["title"], motion_type=motion[1] if motion else _motion_from_body(body),
+            body=body, full_text=section, start=start, end=start + len(section),
+            offsets=offsets, hearing_date=hearing_date, dept=dept,
+            source_sha256=source_sha256, source_url=source_url, style="san-bernardino-caption",
+        ))
+    return rows
+
+
 def parse(
     pdf_bytes: bytes,
     source_url: str,
@@ -630,7 +687,7 @@ def parse(
 
     pages = _strip_pages(raw_pages)
     plain, offsets = _join_pages(pages)
-    hearing_date = _parse_url_date(source_url) or _parse_long_date(plain[:1500])
+    hearing_date = _calendar_date(plain) or _parse_url_date(source_url) or _parse_long_date(plain[:1500])
     if hearing_date is None:
         return []
     dept = _dept_from(plain[:1500], dept_hint, source_url)
@@ -641,7 +698,8 @@ def parse(
     list_rows = _parse_list_style(plain, offsets, hearing_date, dept, source_sha256, source_url)
     if list_rows:
         return list_rows
-    return _parse_formal_style(plain, offsets, hearing_date, dept, source_sha256, source_url)
+    formal = _parse_formal_style(plain, offsets, hearing_date, dept, source_sha256, source_url)
+    return formal or _caption_rows(plain, offsets, hearing_date, dept, source_sha256, source_url)
 
 
 def parse_file(

@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 from ingest.rulings_store import county_digest, read_county_table
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = 4
+VERSION = 5
 ID = re.compile(r"^[0-9a-f]{32}$")
 COUNTY = re.compile(r"^[a-z0-9-]+$")
 TEXT_FIELDS = ("outcome_text", "body_text", "full_text")
@@ -30,6 +30,16 @@ SUMMARY_FIELDS = (
     "source_url", "ingest_ts", "status", "previous_version_id",
 )
 PENDING = re.compile(r"calendar\s+notes\s+are\s+not\s+yet\s+available[\s\S]*check\s+back\s+for\s+updated\s+notes", re.I)
+# Limit this label to the opening disposition. General directions such as
+# "if no tentative ruling is posted" also occur above actual decisions.
+NO_TENTATIVE = re.compile(
+    r"^[\s*•:–—-]*(?:(?:adjudication|hearing required|mandatory settlement conference)"
+    r"[\s.:–—-]+)?(?:(?:there (?:is|are)|the court has)\s+)?"
+    r"no\s+(?:written\s+)?tentative(?:\s+(?:rulings?|decisions?|opinions?))?"
+    r"(?=\s*(?:$|[.:;,!–—*-]|\b(?:(?:(?:will be|is) )?(?:issued|posted)|will issue|"
+    r"at this time|on the merits|on (?:this matter|these matters))\b))",
+    re.I,
+)
 LABEL_LIMITS = {"case_title": 512, "motion_type": 256}
 # Amy, 2026-10-07: the index carries each ruling's disposition and its opening
 # lines, so the list and search work without opening rulings; the complete
@@ -72,6 +82,17 @@ def clip(value, limit: int) -> str:
     return text[: cut if cut > limit // 2 else limit].rstrip() + "\u2026"
 
 
+def record_status(row: dict) -> str:
+    """Distinguish a court's placeholder from a published ruling or note."""
+    preview = next((str(row.get(key) or "") for key in TEXT_FIELDS if row.get(key)), "")
+    if row.get("status") == "pending" or PENDING.search(preview):
+        return "pending"
+    opening = " ".join(preview[:320].split())
+    if row.get("status") == "no_tentative" or NO_TENTATIVE.match(opening):
+        return "no_tentative"
+    return "published"
+
+
 def summary_row(row: dict, county: str) -> dict:
     result = {key: row[key] for key in SUMMARY_FIELDS if key in row}
     result["county"] = county
@@ -82,9 +103,8 @@ def summary_row(row: dict, county: str) -> dict:
         if isinstance(result.get(key), str) and len(result[key]) > maximum:
             result[key] = ""
     # Preserve the viewer's pending-note classification without releasing notes.
-    preview = next((str(row.get(key) or "") for key in TEXT_FIELDS if row.get(key)), "")
-    result["status"] = "pending" if row.get("status") == "pending" or PENDING.search(preview) else "published"
-    if result["status"] == "published":
+    result["status"] = record_status(row)
+    if result["status"] != "pending":
         outcome = clip(row.get("outcome_text"), OUTCOME_EXCERPT)
         opening = clip(row.get("body_text") or row.get("full_text"), OPENING_EXCERPT)
         # The viewer's list and search already read these names; the detail
@@ -160,7 +180,8 @@ def apply_calendar(result: dict, row: dict, calendars: dict) -> None:
             result["original_hearing_date"] = result.get("hearing_date")
             result.update(hearing_date=day, date_source=source_label)
     if "dept" in fields and fields["dept"] != result.get("dept"):
-        if not re.fullmatch(r"(?:SM Dept )?\d{1,4}", fields["dept"]):
+        napa_letter = row.get("county") == "napa" and re.fullmatch(r"[A-Z]", fields["dept"])
+        if not napa_letter and not re.fullmatch(r"(?:SM Dept )?\d{1,4}", fields["dept"]):
             raise ValueError("invalid calendar department")
         result["original_dept"] = result.get("dept")
         result["dept"] = fields["dept"]

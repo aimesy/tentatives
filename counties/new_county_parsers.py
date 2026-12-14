@@ -335,6 +335,19 @@ def parse_ventura(
         return []
     header = re.search(r"(?m)^(?P<num>[A-Z0-9]{5,30}):\s*(?P<title>.+?)\s*$", plain)
     date_dept = re.search(r"(?P<date>\d{1,2}/\d{1,2}/\d{4})\s+in\s+Department\s+(?P<dept>[A-Z0-9]+)", plain)
+    if not header and date_dept:
+        header = re.search(r"(?m)^(?P<num>20\d{2}[A-Z]{4}\d{6})[ \t]+(?P<title>.+)$", plain[:date_dept.start()])
+    if not date_dept:
+        # Department 42 also publishes one decision per file with a caption,
+        # docket, weekday, date, and department on separate lines.
+        header = re.match(
+            r"(?is)^(?P<title>.{3,260}?)\s*\n(?P<num>20\d{2}[A-Z]{4}\d{6})\s*\n", plain,
+        )
+        if header:
+            date_dept = re.compile(
+                r"(?i)[a-z]+ *[-–—] *(?P<date>[A-Za-z]+ \d{1,2},? \d{4})\s+"
+                r"(?:Judge [^;,\n]+[;,] *)?Dep(?:t\.?|artment) *(?P<dept>[A-Z0-9]+)\b",
+            ).match(plain, header.end())
     if not header or not date_dept:
         return []
     hearing_date = parse_date_value(date_dept.group("date"))
@@ -344,10 +357,10 @@ def parse_ventura(
     motion = ""
     for line in after_date:
         line = inline(line)
-        if line and not line.isdigit():
+        if line and not line.isdigit() and line.upper() not in {"TENTATIVE", "TENTATIVE RULING"}:
             motion = line
             break
-    body_match = re.search(r"Tentative Ruling:\s*(?P<body>.*)", plain, re.IGNORECASE | re.DOTALL)
+    body_match = re.search(r"Tentative(?: Ruling)?:\s*(?P<body>.*)", plain, re.IGNORECASE | re.DOTALL)
     if body_match:
         body = body_match.group("body")
     elif motion:
@@ -406,11 +419,28 @@ def parse_monterey(
     pages, plain, _offsets = _pdf_text(pdf_bytes)
     plain = re.sub(r"(?im)^\s*Page \d+ of \d+\s*$", "", plain)
     case = _MONTEREY_CASE.search(plain)
-    if not case:
-        return []
-    title_start = re.search(r"TENTATIVE RULING", plain, re.IGNORECASE)
+    title_start = re.search(r"TENTATIVE RULINGS?\b", plain, re.IGNORECASE)
     title_from = title_start.end() if title_start else 0
     date_match = re.search(r"Hearing Date:\s*([A-Za-z]+ \d{1,2},? \d{4})", plain, re.IGNORECASE)
+    if title_start and date_match:
+        # A docket cited later in the analysis does not label this order.
+        region = plain[title_from:date_match.start()]
+        printed = re.compile(r"\b(?:\d{2}(?:CV|PR)\d{5,6}|M\d{5})\b")
+        case = printed.search(plain, title_from, date_match.start())
+        if not case:
+            # Some court-supplied orders omit the docket entirely.
+            split = re.split(r"\n\s*\n", region.strip(), maxsplit=1)
+            day = parse_date_value(date_match[1])
+            if day and len(split) == 2 and re.search(r"(?i)\bv(?:s)?\.?\s", split[0]) and len(split[0]) < 260:
+                return [make_ruling(
+                    county="monterey", source_sha256=sha, source_url=source_url, parser_version="monterey-v2",
+                    style="monterey-one-ruling", index=1, case_number="", case_title=split[0],
+                    hearing_date=day, full_text=plain, body_text=plain[date_match.end():], motion_type=split[1],
+                    division=division_hint or "Tentative Rulings", dept=dept_hint, page_start=1,
+                    page_end=max(1, len(pages)),
+                )]
+    if not case:
+        return []
     if date_match:
         hearing_date = parse_date_value(date_match.group(1))
         motion_region = plain[case.end() : date_match.start()]
@@ -470,7 +500,7 @@ def parse_monterey(
             full_text=plain,
             body_text=body,
             motion_type=" ".join(motion_lines),
-            division=division_hint or "Tentative Rulings",
+            division="Probate" if "PR" in case[0] else (division_hint or "Tentative Rulings"),
             dept=dept_hint,
             page_start=1,
             page_end=max(1, len(pages)),
@@ -700,21 +730,30 @@ def parse_san_benito(
 ) -> list[Ruling]:
     sha = source_sha(pdf_bytes, source_sha256)
     _pages, plain, offsets = _pdf_text(pdf_bytes)
-    hearing_date = find_date(plain[:1200])
+    hearing_date = find_date(re.sub(r"(\d)\s+,", r"\1,", plain[:1200]))
     if not hearing_date:
         return []
     dept = dept_hint
     dept_match = re.search(r"Courtroom\s+#?(\d+)", plain, re.IGNORECASE)
     if dept_match:
         dept = dept_match.group(1)
-    anchors = list(re.finditer(r"(?m)^(?P<num>(?:FL|CU|PR)-\d{2}-\d{5})\s+(?P<title>.+)$", plain))
+    anchors = list(re.finditer(r"(?m)^(?P<num>(?:FL|CU|PR|CL)-\d{2}-\d{5})\s+(?P<title>.+)$", plain))
     rulings: list[Ruling] = []
     for i, anchor in enumerate(anchors):
         raw_end = anchors[i + 1].start() if i + 1 < len(anchors) else len(plain)
         marker = SAN_BENITO_END_RE.search(plain[anchor.start():raw_end])
         end = anchor.start() + marker.start() if marker else raw_end
+        trailing = re.search(r"(?i)\s*Page \d+ of \d+\s*\Z", plain[anchor.start():end])
+        if trailing:
+            end = anchor.start() + trailing.start()
         block = clean_lines(plain[anchor.start() : end])
+        title = anchor["title"]
         body = block[block.find(anchor.group("title")) + len(anchor.group("title")) :]
+        if anchor["num"].startswith("CL-"):
+            header = re.split(r"(?im)^\s*On calendar for\b", block, maxsplit=1)
+            if len(header) == 2:
+                title = re.sub(r"\b\d{1,2}-\d{1,2}-\d{4}\b", "", header[0][len(anchor["num"]):])
+                body = block[len(header[0]):]
         page_start, page_end = _page_span(offsets, anchor.start(), end)
         rulings.append(
             make_ruling(
@@ -725,11 +764,11 @@ def parse_san_benito(
                 style="san-benito-list",
                 index=len(rulings) + 1,
                 case_number=anchor.group("num"),
-                case_title=anchor.group("title"),
+                case_title=title,
                 hearing_date=hearing_date,
                 full_text=block,
                 body_text=body,
-                division=division_hint or _case_division(anchor.group("num")),
+                division="Civil" if anchor["num"].startswith("CL-") else (division_hint or _case_division(anchor.group("num"))),
                 dept=dept,
                 page_start=page_start,
                 page_end=page_end,
@@ -850,6 +889,11 @@ def parse_napa(
         block = clean_lines(plain[anchor.start() : end])
         ruling_match = re.search(r"TENTATIVE RULING:\s*(?P<body>.*)", block, re.IGNORECASE | re.DOTALL)
         if not ruling_match:
+            ruling_match = re.search(
+                r"(?m)^(?P<body>APPEARANCE REQUIRED\. The Court will hear argument\b.*)",
+                block, re.DOTALL,
+            )
+        if not ruling_match:
             continue
         before = block[: ruling_match.start()]
         motion_lines = [line for line in before.splitlines()[1:] if inline(line)]
@@ -889,6 +933,15 @@ def parse_san_luis_obispo(
     if not plain or "no tentative rulings" in plain.lower():
         return []
     civil = re.search(r"(?m)^(?P<title>.+?),\s*(?P<num>\d{2}(?:CV|LC)-\d{4})\s*$", plain[:1000])
+    if not civil:
+        # A caption above a labelled hearing/date pair is one decision.
+        # Keep the lead number and the full consolidated caption in the text.
+        civil = re.match(
+            r"(?is)^(?:\d+\s*\n\s*)?(?P<title>.{3,360}?),\s*"
+            r"(?P<num>(?:\d{2}(?:CVP?|LC|PR)-?\d{4}|(?:CV|PR)\d{5,6}))\b"
+            r"(?:\s*\(consolidated\s+with\s+[^)]{3,150}\)(?:\s*LEAD)?)?\s*"
+            r"(?=Hearing:.{2,540}?\bDate:\s*[A-Z])", plain[:1200],
+        )
     if civil:
         date_match = re.search(r"Date:\s*([A-Za-z]+ \d{1,2},? \d{4})", plain, re.IGNORECASE)
         hearing_date = parse_date_value(date_match.group(1)) if date_match else find_date(plain[:1000])
@@ -909,7 +962,7 @@ def parse_san_luis_obispo(
                 full_text=plain,
                 body_text=plain[(date_match.end() if date_match else civil.end()) :],
                 motion_type=motion_match.group("motion") if motion_match else "",
-                division=division_hint or "Civil Law and Motion",
+                division="Probate" if "PR" in civil["num"] else (division_hint or "Civil Law and Motion"),
                 dept=dept_hint,
                 page_start=1,
                 page_end=max(1, len(pages)),
@@ -920,12 +973,14 @@ def parse_san_luis_obispo(
     if not hearing_date:
         return []
     dept = dept_hint
-    dept_match = re.search(r"in\s+Department\s+([A-Za-z0-9 ]+),", plain[:800], re.IGNORECASE)
+    dept_match = re.search(r"in\s+Department\s+([A-Za-z0-9 -]+),", plain[:800], re.IGNORECASE)
     if dept_match:
         dept = inline(dept_match.group(1))
     normalized_pages = [_normalize_slo_probate_page(page) for page in pages]
     plain, offsets = join_pages(normalized_pages)
     slo_probate_num = r"\d{2}(?:PR|CVP|LCP)-\d{4}"
+    if re.search(r"(?i)\bProbate Calendar for ", plain[:750]):
+        slo_probate_num = r"\d{2}(?:PR|CVP?|LCP)-\s*\d{4}"
     anchors = list(re.finditer(rf"(?m)^\s*(?:\d+[ \t]+)?(?P<num>{slo_probate_num})\b", plain))
     rulings: list[Ruling] = []
     for i, anchor in enumerate(anchors):
@@ -939,9 +994,8 @@ def parse_san_luis_obispo(
             block_text = block_text[: min(trim_points)]
         end = anchor.start() + kept_end if kept_end else raw_end
         block = clean_lines(block_text)
-        lines = [inline(line) for line in block.splitlines() if inline(line)]
-        tail = re.sub(rf"^(?:\d+[ \t]+)?{slo_probate_num}\b[ \t]*", "", lines[0]).strip() if lines else ""
-        tail_lines = ([tail] if tail else []) + lines[1:]
+        caption = re.sub(rf"^(?:\d+[ \t]+)?{slo_probate_num}\b\s*", "", block, count=1)
+        tail_lines = [inline(line) for line in caption.splitlines() if inline(line)]
         body_idx = _first_body_line(tail_lines)
         page_start, page_end = _page_span(offsets, anchor.start(), end)
         rulings.append(
@@ -952,7 +1006,7 @@ def parse_san_luis_obispo(
                 parser_version="slo-v1",
                 style="slo-probate-table",
                 index=len(rulings) + 1,
-                case_number=anchor.group("num"),
+                case_number="".join(anchor["num"].split()),
                 case_title=" ".join(tail_lines[:body_idx]) or anchor.group("num"),
                 hearing_date=hearing_date,
                 full_text=block,
@@ -1091,15 +1145,21 @@ def parse_marin(
     rulings: list[Ruling] = []
     form_anchors = list(
         re.finditer(
-            r"(?im)^DATE:\s*(?P<date>\d{1,2}/\d{1,2}/\d{2,4}).{0,80}?"
+            r"(?im)^DAT\s*E:\s*(?P<date>\d{1,2}/\d{1,2}/\d{2,4}).{0,80}?"
             r"DEPT:\s*(?P<dept>[A-Z0-9]+).{0,80}?C\s*ASE\s+NO:\s*(?P<num>[A-Z ]+\d+)",
             plain,
         )
     )
     for i, anchor in enumerate(form_anchors):
         end = form_anchors[i + 1].start() if i + 1 < len(form_anchors) else len(plain)
+        banner = re.search(
+            r"(?i)\s*SUPERIOR COURT OF CALIFORNIA\s+COUNTY OF MARIN\s*\Z",
+            plain[anchor.start():end],
+        )
+        if banner:
+            end = anchor.start() + banner.start()
         block = clean_lines(plain[anchor.start() : end])
-        ruling_match = re.search(r"(?im)^RULING\s*(?P<body>.*)", block, re.DOTALL)
+        ruling_match = re.search(r"(?im)^R\s*ULING\s*(?P<body>.*)", block, re.DOTALL)
         if not ruling_match:
             continue
         hearing_date = parse_date_value(anchor.group("date"))
@@ -1107,17 +1167,17 @@ def parse_marin(
             continue
         case_number = inline(anchor.group("num")).replace(" ", "")
         motion_match = re.search(
-            r"NATURE OF PROCEEDINGS:\s*(?P<motion>.*?)(?=\n\s*RULING\b)",
+            r"NAT\s*URE OF PROCEEDINGS:\s*(?P<motion>.*?)(?=\n\s*R\s*ULING\b)",
             block,
             re.IGNORECASE | re.DOTALL,
         )
         plaintiff = re.search(
-            r"PLAINTIFFS?:\s*(?P<party>.*?)(?=\n\s*vs\.)",
+            r"PLAINTIFFS?:\s*(?P<party>.*?)(?=\n\s*vs\s*\.)",
             block,
             re.IGNORECASE | re.DOTALL,
         )
         defendant = re.search(
-            r"DEFENDANTS?:\s*(?P<party>.*?)(?=\n\s*NATURE OF PROCEEDINGS:)",
+            r"DEFENDANTS?:\s*(?P<party>.*?)(?=\n\s*NAT\s*URE OF PROCEEDINGS:)",
             block,
             re.IGNORECASE | re.DOTALL,
         )
@@ -1127,7 +1187,7 @@ def parse_marin(
             re.IGNORECASE | re.DOTALL,
         )
         respondent = re.search(
-            r"RESPONDENT:\s*(?P<party>.*?)(?=\n\s*NATURE OF PROCEEDINGS:)",
+            r"RESPONDENT:\s*(?P<party>.*?)(?=\n\s*NAT\s*URE OF PROCEEDINGS:)",
             block,
             re.IGNORECASE | re.DOTALL,
         )
@@ -1221,10 +1281,11 @@ def parse_san_mateo(
         dept = dept_match.group(1)
     anchor_specs: list[tuple[int, re.Match[str], str | None]] = []
     seen_starts: set[int] = set()
-    for anchor in re.finditer(r"(?m)^\s*(?P<num>\d{2}-(?:CIV|CLJ|PRO)-\d{5})\s*$", plain):
+    docket = r"(?:\d{2}-(?:CIV|CLJ|PRO|SCA)-[ \t]*\n?\d{5}|JCCP +\d{4,5})"
+    for anchor in re.finditer(rf"(?m)^[ \t]*(?P<num>{docket})[ \t]*$", plain):
         anchor_specs.append((anchor.start(), anchor, None))
         seen_starts.add(anchor.start())
-    for anchor in re.finditer(r"(?m)^\s*(?P<num>\d{2}-(?:CIV|CLJ|PRO)-\d{5})\s+(?P<title>.+)$", plain):
+    for anchor in re.finditer(rf"(?m)^[ \t]*(?P<num>{docket})[ \t]+(?P<title>.+)$", plain):
         if anchor.start() not in seen_starts:
             anchor_specs.append((anchor.start(), anchor, anchor.group("title")))
             seen_starts.add(anchor.start())
@@ -1235,6 +1296,8 @@ def parse_san_mateo(
         end = anchors[i + 1].start() if i + 1 < len(anchors) else len(plain)
         block = clean_lines(plain[anchor.start() : end])
         ruling_match = re.search(r"TENTATIVE RULING:\s*(?P<body>.*)", block, re.IGNORECASE | re.DOTALL)
+        if not ruling_match and re.search(r"(?im)^Motion: +.+\nI\. INTRODUCTION\b", block):
+            ruling_match = re.search(r"(?ms)^[IVX]+\. ORDER\s*(?P<body>.+)", block)
         if not ruling_match:
             continue
         before_raw = block[: ruling_match.start()].splitlines()
@@ -1265,7 +1328,10 @@ def parse_san_mateo(
                 title_parts.append(line)
             title = " ".join(title_parts)
         if not title:
-            for line in before[1:]:
+            for line in block[anchor.end() - anchor.start():].splitlines():
+                line = inline(line)
+                if not line:
+                    continue
                 if re.match(r"^(LINE \d+|\d{1,2}:\d{2}\s*[AP]M?)$", line, re.IGNORECASE):
                     continue
                 title = line
@@ -1286,7 +1352,7 @@ def parse_san_mateo(
                 parser_version="san-mateo-v1",
                 style="san-mateo-calendar",
                 index=len(rulings) + 1,
-                case_number=anchor.group("num"),
+                case_number=re.sub(r"-\s+", "-", anchor.group("num")),
                 case_title=title or anchor.group("num"),
                 hearing_date=hearing_date,
                 full_text=block,

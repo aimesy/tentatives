@@ -86,6 +86,9 @@ The June 24, 2026 parser-output audit is in [docs/parser-output-audit-2026-06-24
 | Judge | A name printed in the court record or identified in a court filename. Select a name to filter the current counties. A department alone leaves this field blank. |
 | Hearing date | The calendar date. A blank date indicates an undated entry. |
 | Outcome | An automatic tag. Open the ruling to read its actual disposition. |
+| No tentative | The opening disposition explicitly says there is no tentative ruling. The record retains the court’s instructions. |
+| Pending | The court posted a placeholder. The viewer links to published records with the same county, case number, department and hearing date. A hearing can cover multiple motions. |
+| CSV | The status column separates published records, no-tentative notices and pending notices. The published_hearing_urls column contains the same hearing links. |
 | Case number | In Santa Clara, the numbered decision takes precedence over the calendar index. If the two differ, the detail view includes the index number and page. |
 
 A link to a Santa Clara entry that previously combined several rulings opens a list of the matching decisions. A retired entry with one match displays that choice. Current ruling links open the decision directly. The original court PDFs stay in the archive.
