@@ -58,6 +58,8 @@ assert.deepEqual(cspSources("connect-src"), ["'self'", "https://tentatives-data.
 assert.ok(cspSources("script-src").includes("https://static.cloudflareinsights.com"), "CSP script-src must allow the Cloudflare Web Analytics beacon");
 assert.doesNotMatch(indexSource + appSource, /raw\.githubusercontent\.com|api\.github\.com|github\.com\/aimesy\/tentatives\/(?:blob|raw)\//, "viewer must not reach the private repository on GitHub directly");
 assert.doesNotMatch(indexSource, /github\.com\/aimesy\/tentatives|aimesy\.github\.io\/sfsc\//, "public controls must not lead to private repositories or the retired SFSC site");
+assert.match(indexSource, /<a [^>]*hbtn-xref[^>]*href="https:\/\/sfsc\.amyc\.us\/#tentatives"/, "The header should open SFSC tentative rulings");
+assert.match(indexSource, /id="directory"[^>]*>(?:(?!<\/section>)[\s\S])*href="https:\/\/sfsc\.amyc\.us\/#tentatives"/, "The county directory should open SFSC tentative rulings");
 assert.match(indexSource, /href="mailto:me@amyc\.us\?subject=Tentatives%20bug%20report"/, "bug reports must reach the public contact");
 assert.match(indexSource, /href="downloads\/tentatives-extension\.zip" download/, "Chrome extension must download from this site");
 assert.match(indexSource, /href="downloads\/tentatives-extension-firefox\.zip" download/, "Firefox extension must download from this site");
