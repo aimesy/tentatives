@@ -97,6 +97,39 @@ def summary_row(row: dict, county: str) -> dict:
 
 
 CALENDAR_FILE = "_calendar.json"
+LINK_FILE = "_former_links.json"
+
+
+def link_digest(directory: Path) -> str | None:
+    path = directory / LINK_FILE
+    return digest(path) if path.is_file() else None
+
+
+def link_fields(fields: dict, current: set[str]) -> dict:
+    """Copy only public calendar references. A retired link may have several targets."""
+    result = {}
+    prior = []
+    for entry in fields.get("former_links", []):
+        old = entry["ruling_id"]
+        dept = entry["dept"]
+        index = entry["ruling_index"]
+        day = entry["hearing_date"]
+        if not ID.fullmatch(old) or old in current or type(index) is not int or index < 1:
+            raise ValueError("invalid retired ruling link")
+        if dept is not None and not re.fullmatch(r"[\w .-]{0,40}", dept):
+            raise ValueError("invalid retired department")
+        prior.append(dict(ruling_id=old, dept=dept, ruling_index=index,
+                          hearing_date=date.fromisoformat(day).isoformat() if day else None))
+    if prior:
+        result["former_links"] = prior
+    if "index_reference" in fields:
+        ref = fields["index_reference"]
+        if (ref["reason"] not in {"different", "index_only"}
+                or not re.fullmatch(r"[A-Z0-9/ -]{4,90}", ref["case_number"])
+                or type(ref["page"]) is not int or ref["page"] < 1):
+            raise ValueError("invalid calendar index reference")
+        result["index_reference"] = {k: ref[k] for k in ("case_number", "page", "reason")}
+    return result
 
 
 def calendar_digest(directory: Path) -> str | None:
@@ -158,6 +191,8 @@ def ready(source: Path, *, verify_outputs: bool = True) -> bool:
         return False
     if manifest.get("calendar_sha256") != calendar_digest(source.parent):
         return False
+    if manifest.get("links_sha256") != link_digest(source.parent):
+        return False
     for relative, expected in manifest.get("outputs", {}).items():
         path = source.parent / relative
         if not path.is_file() or path.stat().st_size != expected["bytes"]:
@@ -176,6 +211,14 @@ def build_county(source: Path, *, refresh_calendar: bool = False) -> int:
     rows = read_county_table(source.parent).to_pylist()
     calendars = calendar_for_rows(source.parent, rows, refresh_calendar=refresh_calendar)
     calendar_path = source.parent / CALENDAR_FILE
+    link_path = source.parent / LINK_FILE
+    links = {}
+    if link_path.exists():
+        entries = json.loads(link_path.read_bytes())
+        current = {r["ruling_id"] for r in rows}
+        if not entries.keys() <= current:
+            raise ValueError(f"missing target of a former link in {county}")
+        links = {key: link_fields(value, current) for key, value in entries.items()}
     summaries = []
     records: dict[str, dict] = {}
     for row in rows:
@@ -184,6 +227,8 @@ def build_county(source: Path, *, refresh_calendar: bool = False) -> int:
             raise ValueError(f"invalid ruling_id in {county}")
         summary = summary_row(row, county)
         apply_calendar(summary, row, calendars)
+        if ruling_id in links:
+            summary.update(links[ruling_id])
         summaries.append(summary)
         record = {
             "ruling_id": ruling_id, "county": county,
@@ -206,6 +251,7 @@ def build_county(source: Path, *, refresh_calendar: bool = False) -> int:
         "version": VERSION, "visibility": "non-public:private",
         "source_sha256": county_digest(source.parent), "rows": len(summaries), "outputs": outputs,
         **({"calendar_sha256": calendar_digest(source.parent)} if calendar_path.exists() else {}),
+        **({"links_sha256": link_digest(source.parent)} if link_path.exists() else {}),
     })
     return len(summaries)
 

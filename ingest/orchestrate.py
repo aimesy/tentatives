@@ -72,6 +72,13 @@ def _key_text(value: object) -> str:
 
 def ruling_logical_key(row: dict) -> tuple[str, str, str, str, str]:
     """Stable duplicate key for recaptured HTML pages with changed chrome."""
+    if row.get("county") == "santa-clara":
+        # In Santa Clara body_text holds the officer's name. Two decisions
+        # can have the same case, day, officer and motion but different text.
+        compact = "".join(str(row.get("full_text") or "").split())
+        return ("santa-clara", _key_text(row.get("case_number")).upper(),
+                _key_text(row.get("hearing_date")), _key_text(row.get("dept")),
+                hashlib.sha256(compact.encode()).hexdigest())
     return (
         _key_text(row.get("county")),
         _key_text(row.get("case_number")).upper(),
@@ -337,6 +344,14 @@ def process_county(
     captures = captures_index(county_archive)
 
     new_rulings: list[dict] = []
+    calendar_notes = {}
+    old_records = {}
+    if county == "santa-clara" and reparse_existing and parquet_path.exists():
+        for existing in read_county_table(county_data).to_pylist():
+            old_records[(existing["source_sha256"], existing["full_text"])] = existing
+            # A later recapture can sort before the original PDF by hash.
+            # Reserve the original printed decision's existing permalink.
+            seen_logical_keys.add(ruling_logical_key(existing))
     source_extensions = PARSER_EXTENSIONS.get(county, {".pdf"}) if parser else set()
     source_paths = iter_content_addressed_sources(county_archive, source_extensions) if parser else []
     skipped_existing = 0
@@ -361,22 +376,29 @@ def process_county(
         source_url = cap.get("source_url") or f"archive://{county}/{actual_sha}{source_path.suffix.lower()}"
 
         parse_content = parser_content_bytes(county, source_path, actual_sha)
-        rulings = parser(
-            parse_content,
-            **parser_kwargs(
-                parser,
-                source_url=source_url,
-                source_sha256=actual_sha,
-                capture=cap,
-            ),
-        )
+        kwargs = parser_kwargs(parser, source_url=source_url, source_sha256=actual_sha, capture=cap)
+        if county == "santa-clara" and "calendar_notes" in inspect.signature(parser).parameters:
+            kwargs["calendar_notes"] = calendar_notes
+        rulings = parser(parse_content, **kwargs)
         parsed_sources += 1
         parsed_rows = [r.to_row() for r in rulings]
+        retained = set()
+        if old_records:
+            # Reproduce the stable IDs retained during the v1 calendar migration.
+            for row in parsed_rows:
+                existing = old_records.get((actual_sha, row["full_text"]))
+                if existing:
+                    ref = calendar_notes.pop(row["ruling_id"], None)
+                    row["ruling_id"] = existing["ruling_id"]
+                    row["ruling_index"] = existing["ruling_index"]
+                    retained.add(existing["ruling_id"])
+                    if ref:
+                        calendar_notes[row["ruling_id"]] = ref
         unseen = [
             row
             for row in parsed_rows
             if row["ruling_id"] not in seen_ids
-            and ruling_logical_key(row) not in seen_logical_keys
+            and (row["ruling_id"] in retained or ruling_logical_key(row) not in seen_logical_keys)
         ]
         new_rulings.extend(unseen)
         seen_ids.update(row["ruling_id"] for row in unseen)
@@ -456,6 +478,16 @@ def process_county(
     else:
         combined = new_table
     written = write_county_table(combined, county_data)
+    if calendar_notes:
+        from ingest.build_viewer_data import LINK_FILE, write
+        path = county_data / LINK_FILE
+        references = json.loads(path.read_bytes()) if path.exists() else {}
+        for row in new_rulings:
+            rid = row["ruling_id"]
+            if rid in calendar_notes:
+                references.setdefault(rid, {})["index_reference"] = calendar_notes[rid]
+        if references:
+            write(path, references)
     print(f"  wrote {', '.join(str(p.relative_to(REPO)) for p in written)}")
     return len(new_rulings)
 

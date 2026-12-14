@@ -1768,3 +1768,26 @@ td.col-id, .modal-footer .ruling-id { overflow-wrap: anywhere; white-space: norm
   #browse-counties { min-height: 2rem; margin-block: 0; }
   .view-strip { align-items: center; padding-bottom: 0.25rem; }
 }
+
+/* Narrow the current search to a named officer, including on mobile cards. */
+.judge-link {
+  background: transparent;
+  border: 0;
+  color: var(--link);
+  font: inherit;
+  text-align: left;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: inherit;
+  vertical-align: top;
+  padding: 0;
+  cursor: pointer;
+}
+.judge-link:hover, .judge-link[aria-pressed="true"] {
+  text-decoration: underline;
+  text-underline-offset: .16em;
+}
+.judge-link:focus-visible { outline-offset: -1px; }
+#modal-disposition[hidden], #modal-outcome[hidden] { display: none; }

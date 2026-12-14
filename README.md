@@ -4,7 +4,7 @@ California superior court tentative rulings, court calendar notes, and other per
 
 The point is preservation first, parsing second. The archive keeps the court source material. The data pipeline normalizes counties only after the parser has fixtures and tests.
 
-> San Francisco Superior Court's general civil, housing, probate, and asbestos litigation departments live in a sibling repo: **[aimesy/sfsc](https://sfsc.amyc.us/)** ([searchable viewer](https://sfsc.amyc.us/)). The San Francisco rows in this repo are the **Unified Family Court** (UFC) calendars only. Everything else SF posts - Departments 204 (Probate), 301 (Discovery), 302 (Civil Law and Motion), 304 (Asbestos Law and Motion), and 501 (Real Property) - is over there.
+> San Francisco Superior Court's general civil, housing, probate, and asbestos litigation departments live in a sibling repo: **[aimesy/sfsc](https://github.com/aimesy/sfsc#tentative-rulings)** ([searchable viewer](https://sfsc.amyc.us/)). The San Francisco rows in this repo are the **Unified Family Court** (UFC) calendars only. Everything else SF posts - Departments 204 (Probate), 301 (Discovery), 302 (Civil Law and Motion), 304 (Asbestos Law and Motion and Asbestos Discovery), and 501 (Real Property) - is over there.
 
 - Viewer: [tentatives.amyc.us](https://tentatives.amyc.us/)
 - Chrome extension: [tentatives-extension.zip](https://tentatives.amyc.us/downloads/tentatives-extension.zip)
@@ -61,7 +61,7 @@ Parser support means archived material is converted into normalized rows in `dat
 | San Luis Obispo | yes | yes | Public Google Drive department/probate folders. |
 | San Mateo | yes | yes | Static weekday PDFs for civil, probate, family, and related calendars. |
 | Santa Barbara | yes | yes | Public Drupal tentative-ruling detail pages. |
-| Santa Clara | yes | yes | Department PDF pages; changed hashes matter. |
+| Santa Clara | yes | yes | Department PDFs. A calendar line can point to a decision several pages later. |
 | Santa Cruz | yes | yes | Public Google Drive weekday PDFs. |
 | Shasta | yes | yes | Department PDFs; changed hashes matter. |
 | Sierra | yes | yes | Public Google Drive category PDFs; often sparse. |
@@ -77,7 +77,18 @@ See [docs/county-plans.md](docs/county-plans.md) for the broader county triage.
 
 ## Data Quality Notes
 
-The current parser-output audit is in [docs/parser-output-audit-2026-06-24.md](docs/parser-output-audit-2026-06-24.md). Use it for current parser sanity findings and semantic follow-up areas. The LIVE table and the detailed coverage tables, generated from current parquet data, are in the [aimesy/tentatives-data](https://github.com/aimesy/tentatives-data) README.
+The June 24, 2026 parser-output audit is in [docs/parser-output-audit-2026-06-24.md](docs/parser-output-audit-2026-06-24.md). The LIVE table and the detailed coverage tables, generated from current parquet data, are in the [aimesy/tentatives-data](https://github.com/aimesy/tentatives-data) README.
+
+### Reading the viewer
+
+| Field | Source |
+|---|---|
+| Judge | A name printed in the court record or identified in a court filename. Select a name to filter the current counties. A department alone leaves this field blank. |
+| Hearing date | The calendar date. A blank date indicates an undated entry. |
+| Outcome | An automatic tag. Open the ruling to read its actual disposition. |
+| Case number | In Santa Clara, the numbered decision takes precedence over the calendar index. If the two differ, the detail view includes the index number and page. |
+
+A link to a Santa Clara entry that previously combined several rulings opens a list of the matching decisions. A retired entry with one match displays that choice. Current ruling links open the decision directly. The original court PDFs stay in the archive.
 
 ## How It Works
 
@@ -90,7 +101,7 @@ The current parser-output audit is in [docs/parser-output-audit-2026-06-24.md](d
 7. Layout captures are logged in `archive/<county>/layout-captures.ndjson`.
 8. `python -m ingest.orchestrate` parses archived material into Parquet.
 9. `python -m ingest.slice_rulings` stores per-ruling PDFs at `archive/<county>/rulings/<ruling_id[:2]>/<ruling_id>.pdf` whenever the parsed source is a PDF. For parsed DOCX sources, it writes a derived text PDF while retaining the original DOCX bytes.
-10. `python -m ingest.build_viewer_data` derives metadata summaries and individual complete text records from the preserved Parquet sources. `site/` loads only metadata on startup and requests text when a ruling opens.
+10. `python -m ingest.build_viewer_data` derives metadata summaries and individual complete text records from the preserved Parquet sources. `site/` loads the county directory first, fetches the selected county indexes and requests text when a ruling opens.
 
 Re-capture is cheap. For ordinary source-file URLs, the extension skips URLs already logged. For Orange, Santa Clara, Shasta, and Tuolumne, it fetches and hashes first because courts reuse the same filenames while changing the contents. For Contra Costa HTML pages and layout fingerprints, only changed hashes are logged.
 

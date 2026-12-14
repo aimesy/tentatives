@@ -23,6 +23,7 @@ const SEARCH_FIELDS = [
   "case_number",
   "case_title",
   "_shortId",
+  "_indexNumber",
   "ruling_id",
   "judge",
   "motion_type",
@@ -323,6 +324,13 @@ function normalizeRow(row) {
   row.status = inferredStatus(row);
   row._shortId = buildShortId(row);
   row._rowId = row.ruling_id || row._shortId;
+  if (row.index_reference) row._indexNumber = row.index_reference.case_number;
+  if (row.former_links?.length) {
+    row._formerIds = row.former_links.flatMap((link) => {
+      const short = buildShortId({ ...link, county: row.county });
+      return [link.ruling_id, short, short + "-" + link.ruling_id.slice(0, 8), short + "-" + link.ruling_id];
+    });
+  }
   if ("original_hearing_date" in row || "original_dept" in row) {
     row._oldId = buildShortId({
       ...row,
@@ -363,7 +371,7 @@ function indexCounty(rows) {
   const previousIds = new Set();
   for (const row of rows) {
     if (row.previous_version_id) previousIds.add(row.previous_version_id);
-    for (const key of [row._shortId, row._oldId]) {
+    for (const key of [row._shortId, row._oldId, ...(row._formerIds || [])]) {
       if (!key) continue;
       if (!owners.has(key)) owners.set(key, row.ruling_id);
       else if (owners.get(key) !== row.ruling_id) owners.set(key, null);
@@ -404,10 +412,14 @@ function publishCounties() {
   if (!state.pendingFocusId || load.loading || load.waiting) return;
   const matches = rowsForId(state.pendingFocusId);
   $("link-choices").replaceChildren();
-  if (matches.length === 1) {
+  const pending = state.pendingFocusId;
+  const earlier = matches.some((row) => row._formerIds?.includes(pending) || row._formerIds?.includes(pending.toLowerCase()));
+  if (matches.length === 1 && !earlier) {
     openModal(matches[0]);
-  } else if (matches.length > 1) {
-    $("link-detail").textContent = `${matches.length} rulings share this short ID. Choose a ruling.`;
+  } else if (matches.length) {
+    $("link-detail").textContent = earlier
+      ? (matches.length === 1 ? "The earlier entry is part of this ruling." : "The earlier calendar entry covers several rulings. Choose a case.")
+      : `${matches.length} rulings share this short ID. Choose a ruling.`;
     for (const row of matches) {
       const choice = document.createElement("button");
       choice.type = "button";
@@ -867,6 +879,18 @@ function renderRow(r, idx, pageIdx = idx) {
   appendCell(tr, r.dept || "", "col-dept");
   const judgeCell = appendCell(tr, r.judge || r.judge_name || "", "col-judge");
   judgeCell.title = r.judge ? [r.judge, r.judge_source].filter(Boolean).join(" · ") : "No named officer identified";
+  if (r.judge) {
+    const button = document.createElement("button");
+    const filter = state.columnFilters.get("judge");
+    const selected = filter?.size === 1 && filter.has(r.judge);
+    button.className = "judge-link";
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(selected));
+    button.title = (selected ? "Clear judge filter" : "Show only " + r.judge) +
+      (r.judge_source ? " · " + r.judge_source : "");
+    button.textContent = r.judge;
+    judgeCell.replaceChildren(button);
+  }
   const hearingCell = appendCell(tr, r.hearing_date || "Undated", "col-date");
   hearingCell.title = r.date_source || "";
   appendCell(tr, r.case_number || "", "col-case");
@@ -1168,6 +1192,20 @@ function previousVersionsHtml(row) {
     + `</details>`;
 }
 
+function calendarReference(row) {
+  const ref = row.index_reference;
+  if (!ref) return "";
+  return (ref.reason === "different" ? "Different number in index" : "Case number from index")
+    + " · p." + ref.page + " · " + ref.case_number;
+}
+
+function showDisposition(row) {
+  if (!row._textLoaded || !row.outcome_text?.trim()) return false;
+  const full = row.full_text || row.body_text || "";
+  const disposition = row.outcome_text.trim();
+  return disposition.length < full.length * 0.65 || !full.includes(disposition);
+}
+
 function renderDossierDetail(row) {
   const detail = $("dossier-detail");
   if (!detail || !row) return;
@@ -1179,6 +1217,7 @@ function renderDossierDetail(row) {
   const range = pageRangeLabel(row);
   const meta = [
     row.case_number,
+    calendarReference(row),
     COUNTY_LABEL[row.county] || row.county,
     row.dept ? `Dept ${row.dept}` : "",
     [row.judge, row.judge_source].filter(Boolean).join(" · "),
@@ -1205,7 +1244,7 @@ function renderDossierDetail(row) {
     + (sourceUrl ? `<a class="btn" href="${esc(sourceUrl.href)}" target="_blank" rel="noopener">${esc(rawSourceLabel(row))}</a>` : "")
     + `</div></div>`
     + dossierSection("M", "Motion", `<div class="dossier-motion">${esc(row.motion_type || "")}</div>`)
-    + dossierSection("1", "Disposition", `<div class="dossier-ruling">${esc(outcomeText)}</div>`)
+    + (showDisposition(row) ? dossierSection("1", "Disposition", `<div class="dossier-ruling">${esc(outcomeText)}</div>`) : "")
     + dossierSection("T", "Full text", `<div class="dossier-ruling">${esc(fullText)}</div>`)
     + previousVersionsHtml(row)
     + `<div class="dossier-foot">source: parsed ruling row${range ? `; raw source ${esc(range)}` : ""} &middot; derived: outcome label</div>`;
@@ -1298,13 +1337,14 @@ function openModal(rowOrIdx) {
   meta.replaceChildren();
   const pills = [
     { label: r.case_number || "(no case #)" },
+    r.index_reference ? { label: calendarReference(r) } : null,
     { label: COUNTY_LABEL[r.county] || r.county },
     r.dept ? { label: `Dept ${r.dept}` } : null,
     r.judge ? { label: [r.judge, r.judge_source].filter(Boolean).join(" · ") } : null,
     r.division ? { label: r.division } : null,
     r._alsoOn ? { label: "Source pages: " + [pageRangeLabel(r), ...r._alsoOn].filter(Boolean).join(", ") } : null,
     { label: [r.hearing_date, r.date_source].filter(Boolean).join(" · ") || "Undated" },
-    { label: r.status === "pending" ? "pending" : ((r.outcome || "other") + (r.conditional ? " (conditional)" : "")) },
+    { label: r.status === "pending" ? "pending" : ("Auto-tag · " + (r.outcome || "other") + (r.conditional ? " (conditional)" : "")) },
     r.continued_to ? { label: `continued -> ${r.continued_to}` } : null,
   ].filter(Boolean);
   for (const p of pills) {
@@ -1314,6 +1354,7 @@ function openModal(rowOrIdx) {
     meta.appendChild(span);
   }
   $("modal-motion").textContent = r.motion_type || "";
+  $("modal-outcome").hidden = $("modal-disposition").hidden = !showDisposition(r);
   $("modal-outcome").textContent = r._textLoaded ? (r.outcome_text || "(empty)") : rulingTextPlaceholder(r);
   $("modal-full").textContent = r._textLoaded ? (r.full_text || r.body_text || "(empty)") : rulingTextPlaceholder(r);
   const oldVersions = $("modal-previous-versions");
@@ -1382,11 +1423,11 @@ function rowsForId(id) {
   if (!id) return [];
   if (/^[0-9a-f]{32}$/i.test(id)) {
     const match = state.rows.find((r) => rowKey(r) === id.toLowerCase());
-    return match ? [match] : [];
+    return match ? [match] : state.rows.filter((r) => r._formerIds?.includes(id.toLowerCase()));
   }
   const matches = new Map();
   for (const row of state.rows) {
-    if (row._shortId === id || row._baseId === id || row._oldId === id) {
+    if (row._shortId === id || row._baseId === id || row._oldId === id || row._formerIds?.includes(id)) {
       matches.set(rowKey(row), row);
     }
   }
@@ -1848,6 +1889,7 @@ function exportCsv() {
     "id", "county", "dept", "judge", "hearing_date", "case_number", "case_title",
     "motion_type", "outcome", "conditional", "continued_to",
     "page_start", "page_end", "source_url", "ruling_id", "ruling_url", "judge_source", "date_source", "additional_source_pages",
+    "index_case_number", "index_page", "index_note",
   ];
   const header = cols.map(csvCell).join(",");
   const lines = [header];
@@ -1871,6 +1913,9 @@ function exportCsv() {
       ruling_url: modalUrlFor(r),
       judge_source: r.judge_source,
       date_source: r.date_source,
+      index_case_number: r.index_reference?.case_number || "",
+      index_page: r.index_reference?.page || "",
+      index_note: r.index_reference?.reason || "",
       additional_source_pages: r._alsoOn ? [...r._alsoOn].join(", ") : "",
     };
     lines.push(cols.map((c) => csvCell(out[c])).join(","));
@@ -2118,6 +2163,17 @@ function wire() {
   // One delegated click handler for the table body: share button vs. PDF
   // link vs. case history vs. row selection/detail.
   $("results-body").addEventListener("click", async (e) => {
+    const judge = e.target.closest("button.judge-link");
+    if (judge) {
+      const row = state.filtered[Number(judge.closest("tr[data-idx]").dataset.idx)];
+      if (!row?.judge) return;
+      if (judge.getAttribute("aria-pressed") === "true") state.columnFilters.delete("judge");
+      else state.columnFilters.set("judge", new Set([row.judge]));
+      closeColFilter();
+      applyFilters();
+      if (e.detail === 0) document.querySelector("#results-body button.judge-link")?.focus();
+      return;
+    }
     const share = e.target.closest("button[data-share]");
     if (share) {
       e.stopPropagation();

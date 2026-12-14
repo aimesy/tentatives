@@ -256,3 +256,38 @@ def test_process_county_prefers_ocr_pdf_sidecar_without_changing_source_identity
 
     assert orchestrate.process_county("fake", dry_run=True) == 1
     assert seen == [(ocr_content, f"archive://fake/{source_sha}.pdf", source_sha)]
+
+
+def test_different_santa_clara_decisions_are_not_the_same_officer_record():
+    first = dict(county="santa-clara", dept="12", hearing_date="2026-05-21", case_number="26CV111111",
+                 body_text="Example Judge", motion_type="Motion to compel", full_text="The motion is granted.")
+    key = orchestrate.ruling_logical_key
+    assert key(first) == key(dict(first, full_text="The motion\nis  granted."))
+    assert key(first) != key(dict(first, full_text="The motion is denied."))
+    assert key(first) != key(dict(first, dept="14"))
+
+
+def test_reparse_retains_each_previously_indexed_pdf_and_its_id(tmp_path, monkeypatch):
+    from dataclasses import replace
+    county = "santa-clara"
+    monkeypatch.setattr(orchestrate, "ARCHIVE", tmp_path / "archive")
+    monkeypatch.setattr(orchestrate, "DATA", tmp_path / "data")
+    monkeypatch.setattr(orchestrate, "REPO", tmp_path)
+    def parse(content, source_url, source_sha256, **kwargs):
+        return [replace(_ruling(source_sha256, source_url), county=county)]
+    monkeypatch.setitem(orchestrate.PARSERS, county, parse)
+    rows = []
+    for content in [b"one", b"two", b"recapture"]:
+        sha = hashlib.sha256(content).hexdigest()
+        src = tmp_path / "archive" / county / sha[:2] / f"{sha}.pdf"
+        src.parent.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(content)
+        if content != b"recapture":
+            row = parse(content, "x", sha)[0].to_row()
+            row["ruling_id"] = sha[-32:]
+            rows.append(row)
+    table = tmp_path / "data" / county / "rulings.parquet"
+    table.parent.mkdir(parents=True)
+    pq.write_table(pa.Table.from_pylist(rows), table)
+    assert orchestrate.process_county(county, reparse_existing=True) == 2
+    assert set(pq.read_table(table)["ruling_id"].to_pylist()) == {r["ruling_id"] for r in rows}

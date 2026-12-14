@@ -84,12 +84,18 @@ def ocr_sidecar_path(county: str, source_sha256: str) -> Path:
     return ARCHIVE / county / "ocr" / source_sha256[:2] / f"{source_sha256}.pdf"
 
 
-def extractable_text_chars(path: Path) -> int | None:
+def extractable_text_chars(path: Path, *, stop_at: int | None = None) -> int | None:
+    """Count text, optionally stopping once a file is known not to need OCR."""
     try:
         reader = pypdf.PdfReader(io.BytesIO(path.read_bytes()))
         if reader.is_encrypted and not reader.decrypt(""):
             return None
-        return sum(len((page.extract_text() or "").strip()) for page in reader.pages)
+        total = 0
+        for page in reader.pages:
+            total += len((page.extract_text() or "").strip())
+            if stop_at is not None and total >= stop_at:
+                break
+        return total
     except Exception:
         return None
 
@@ -146,7 +152,7 @@ def process_county(
         if exists_or_sparse_tracked(target) and not force:
             skipped_other += 1
             continue
-        text_chars = extractable_text_chars(source)
+        text_chars = extractable_text_chars(source, stop_at=min_text_chars)
         if text_chars is None:
             print(f"{county}: skip encrypted/unreadable {source.name}")
             skipped_other += 1

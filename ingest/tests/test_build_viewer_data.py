@@ -82,3 +82,38 @@ def test_clip_keeps_short_text_and_cuts_long_text_at_a_word():
     long = "word " * 400
     clipped = clip(long, OUTCOME_EXCERPT)
     assert len(clipped) <= OUTCOME_EXCERPT + 1 and clipped.endswith("word\u2026")
+
+
+def test_old_links_and_calendar_notes_invalidate_only_the_summary(tmp_path):
+    import pytest
+    from ingest.build_viewer_data import LINK_FILE
+    folder = tmp_path / "santa-clara"
+    folder.mkdir()
+    source = folder / "rulings.parquet"
+    rid, old = "a" * 32, "b" * 32
+    pq.write_table(pa.Table.from_pylist([{"ruling_id": rid, "full_text": "The motion is granted."}]), source)
+    build_county(source)
+    assert ready(source)
+    text = folder / "ruling-text" / rid[:2] / f"{rid}.json"
+    original = text.read_bytes()
+    link = {"ruling_id": old, "dept": "12", "ruling_index": 4, "hearing_date": "2026-05-01"}
+    note = {"case_number": "26CV123456", "page": 2, "reason": "different"}
+    refs = {rid: {"former_links": [dict(link, full_text="OMIT")], "index_reference": dict(note, extra="OMIT")}}
+    path = folder / LINK_FILE
+    path.write_text(json.dumps(refs))
+    assert not ready(source)
+    build_county(source)
+    assert ready(source)
+    row, = json.loads((folder / "summary.json").read_bytes())
+    assert row["former_links"] == [link]
+    assert row["index_reference"] == note
+    assert text.read_bytes() == original
+    for invalid in [
+        {old: refs[rid]}, {rid: {"former_links": [dict(link, ruling_id=rid)]}},
+        {rid: {"index_reference": dict(note, page=0)}},
+        {rid: {"former_links": [dict(link, dept="<script>")]}},
+    ]:
+        path.write_text(json.dumps(invalid))
+        assert not ready(source)
+        with pytest.raises(ValueError):
+            build_county(source)

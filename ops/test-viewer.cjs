@@ -20,6 +20,11 @@ const records = Object.fromEntries(manifest.map(({ slug }, k) => [slug, Array.fr
   outcome: "other", body_text: "An opening line.",
 }))]));
 const target = records.alpha[1];
+const retired = { ruling_id: "a".repeat(32), hearing_date: "2026-04-01", dept: "5", ruling_index: 2 };
+records.alpha[2].former_links = [retired];
+records.alpha[3].former_links = [retired];
+records.alpha[4].former_links = [{ ...retired, ruling_id: "b".repeat(32), ruling_index: 3 }];
+records.alpha[4].index_reference = { case_number: "24CV100001", page: 2, reason: "different" };
 target.page_start = 3;
 records.alpha.push({ ...target, page_start: 6, ingest_ts: "2026-06-02" });
 const link = "?counties=alpha&r=" + target.ruling_id;
@@ -89,6 +94,13 @@ async function test(browser) {
   assert.equal(await page.innerText("#page-info"), "page 4 / 5");
   assert.equal(await page.locator(".rec-main").count(), 50);
   assert.equal(texts.length, 2);
+  await page.locator(".judge-link").first().click();
+  assert.match(await page.innerText("#result-count"), /120 of 240/);
+  assert.equal(await page.locator(".judge-link").first().getAttribute("aria-pressed"), "true");
+  await page.locator(".judge-link").first().press("Enter");
+  assert.equal(await page.locator(".judge-link").first().getAttribute("aria-pressed"), "false");
+  assert.equal(await page.locator("#overlay.open").count(), 0);
+  assert.equal(texts.length, 2);
   await page.click('[data-filter-col="judge"]');
   await page.click('[data-value="Robin Lake"] .cf-only');
   assert.match(await page.innerText("#result-count"), /120 of 240/);
@@ -101,6 +113,14 @@ async function test(browser) {
   await go(new URL(page.url()).search);
   assert.match(await page.innerText("#result-count"), /120 of 240/);
 
+  for (const previous of [retired.ruling_id, "A-260401-D5-2", "A-260401-D5-2-aaaaaaaa"]) {
+    await go("?counties=alpha&r=" + previous);
+    assert.equal(await page.locator("#link-choices button").count(), 2);
+    assert.match(await page.innerText("#link-detail"), /earlier calendar/);
+  }
+  await go("?counties=alpha&r=" + "b".repeat(32));
+  assert.equal(await page.locator("#link-choices button").count(), 1);
+  assert.match(await page.innerText("#link-detail"), /part of this ruling/);
   await go("?r=A-260601-D12-1");
   assert.equal(await page.locator("#link-choices button").count(), 2);
   assert.equal(texts.length, 2);

@@ -41,7 +41,7 @@ import pypdf
 
 from counties.static_pdf import discover_static_pdfs
 from schema import Ruling
-from . import COUNTY_SLUG, PARSER_VERSION
+from . import COUNTY_SLUG, PARSER_VERSION, sections
 
 BASE = "https://santaclara.courts.ca.gov/online-services/tentative-rulings"
 DEPARTMENT_PAGE_SLUGS = {
@@ -140,6 +140,14 @@ _MONTHS = {
     )
 }
 _MONTHS.update({name[:3].upper(): value for name, value in list(_MONTHS.items())})
+_MONTHS["SEPT"] = 9
+CALENDAR_DATE = re.compile(
+    r"(?im)(?:\bDATE(?:[ \t]*:|[ \t]+)\s*(?:(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day,?\s*)?"
+    r"|^[ \t]*(?:\d\.[ \t]*)?(?=[^\n]{8,24}\s+\d{1,2}:\d\d\b))"
+    r"(?:(?P<day_first>\d{1,2})\s+(?P<month_last>[A-Za-z]+)\.?"
+    r"|(?P<month_first>[A-Za-z]+)\.?\s+(?P<day_last>\d{1,2}))"
+    r"\s*,?\s+(?P<year>20\d{2})\b(?=\s*(?:\n|$|TIME|at |\d{1,2}:|\(supp))",
+)
 
 # Continued-to extractor.
 CONTINUED_TO_RE = re.compile(
@@ -151,6 +159,13 @@ CONTINUED_TO_RE = re.compile(
 
 
 def _parse_date(text: str) -> date | None:
+    for match in CALENDAR_DATE.finditer(text):
+        month = _MONTHS.get((match["month_first"] or match["month_last"]).upper())
+        if month:
+            try:
+                return date(int(match["year"]), month, int(match["day_first"] or match["day_last"]))
+            except ValueError:
+                continue
     for m in HEADER_DATE_RE.finditer(text):
         d_str = m.group("m1") or m.group("m2") or m.group("m3") or m.group("m4") or m.group("m5") or m.group("m6")
         if not d_str:
@@ -262,13 +277,42 @@ def _strip_repeating_header(pages: list[str]) -> list[str]:
             out.append("\n".join(lines))
         else:
             kept = lines[prefix_len:]
-            # Drop pure-numeric and "LAW AND MOTION TENTATIVE RULINGS" lines.
+            # A number between the time and a docket, or after "Lines 6-",
+            # belongs to the calendar even when it equals the page number.
             kept = [
-                l for l in kept
-                if not PAGE_NUMBER_RE.match(l)
+                l for j, l in enumerate(kept)
+                if (not PAGE_NUMBER_RE.match(l) or (j and re.search(
+                    r"(?i)(?:\b\d{1,2}:\d{2}|LINES?\s+\d+\s*[-–])\s*$", kept[j - 1]
+                )))
                 and not re.match(r"\s*(?:LAW AND MOTION|PROBATE LAW AND MOTION|COMPLEX CIVIL)\s+TENTATIVE\s+RULINGS\s*$", l, re.IGNORECASE)
             ]
             out.append("\n".join(kept))
+    # A cover, calendar, and individual orders often share only some
+    # headers. Remove a second printed court banner only after matching its
+    # full court, department, officers, date and time against another page.
+    # Keep the first copy and never consume substantive continuation lines.
+    banner = re.compile(
+        r"(?is)^\s*SUPERIOR COURT, STATE OF CALIFORNIA\s+COUNTY OF SANTA CLARA"
+        r".{0,490}?\n[ \t]*DATE:[^\n]+TIME:[^\n]*\n"
+    )
+    notice = re.compile(
+        r"(?is)^\s*To contest the ruling,.{0,540}?Local Rule 8\.?\s*D\.\)?"
+        r"(?:\s*\*+Please specify the issue to be contested when calling the Court and counsel\*+)?"
+    )
+    seen = set()
+    for i, page in enumerate(out):
+        head = banner.match(page)
+        if not head:
+            continue
+        key = " ".join(head[0].split())
+        if key not in seen:
+            seen.add(key)
+            continue
+        rest = page[head.end():]
+        if instructions := notice.match(rest):
+            out[i] = rest[instructions.end():].lstrip()
+        elif re.search(r"(?i)\bDepartment\s+12\b", head[0]) and not rest.lstrip().lower().startswith("to contest"):
+            out[i] = rest.lstrip()
     return out
 
 
@@ -551,21 +595,29 @@ def _parse_case_names_packet(
     source_sha256: str,
     source_url: str,
 ) -> list[Ruling]:
-    match = re.search(
-        r"(?is)\bCalendar\s+lines?\s+[^\n]+\s+"
-        r"Case\s+Names?:\s*(?P<title>.*?)\n\s*"
-        r"Case\s+Nos?\.?:\s*(?P<nums>.*?)\n\s*\n\s*"
-        r"(?P<body>(?:INTRODUCTION|BACKGROUND|DISCUSSION)\b.*)",
-        plain,
-    )
+    # Only reconstruct this historical link within one labelled caption.
+    # Backtracking across the whole calendar both merged unrelated decisions
+    # and could keep a single 40-page packet busy for several minutes.
+    match = re.search(r"(?i)\bCalendar\s+lines?\s+[^\n]+\s+Case\s+Names?:\s*", plain)
     if not match:
         return []
-    nums = [m.group("num") for m in CASE_NUMBER_RE.finditer(match.group("nums"))]
+    head = plain[match.end():match.end() + 850]
+    label = re.search(r"(?i)\n\s*Case\s+Nos?\.?:\s*", head)
+    if not label:
+        return []
+    after = head[label.end():]
+    intro = re.search(r"(?im)^\s*(INTRODUCTION|BACKGROUND|DISCUSSION)\b", after)
+    if not intro or re.search(r"(?i)\b(?:Calendar|Case Name)\b", head[:label.end() + intro.start(1)]):
+        return []
+    listed = after[:intro.start(1)]
+    if re.sub(r"(?i)\b(?:and|et al)\b|[\s.,&/–-]", "", CASE_NUMBER_RE.sub("", listed)):
+        return []
+    nums = [m.group("num") for m in CASE_NUMBER_RE.finditer(listed)]
     if not nums:
         return []
     case_number = " / ".join(dict.fromkeys(nums))
-    title = re.sub(r"\s+", " ", match.group("title")).strip(" ,")
-    body = match.group("body").strip()
+    title = " ".join(head[:label.start()].split()).strip(" ,")
+    body = plain[match.end() + label.end() + intro.start(1):].strip()
     outcome, conditional, continued_to = _classify(body)
     page_start = page_for_offset(match.start())
     page_end = max(page_start, page_for_offset(max(match.start(), len(plain.rstrip()) - 1)))
@@ -606,6 +658,7 @@ def parse(
     source_sha256: str | None = None,
     dept_hint: str | None = None,
     division_hint: str | None = None,
+    calendar_notes: dict | None = None,
 ) -> list[Ruling]:
     if source_sha256 is None:
         source_sha256 = hashlib.sha256(pdf_bytes).hexdigest()
@@ -613,15 +666,61 @@ def parse(
         reader = pypdf.PdfReader(io.BytesIO(pdf_bytes))
     except Exception:
         return []
-    raw_pages = [page.extract_text() or "" for page in reader.pages]
+    raw_pages, layout = extract_pages(reader)
     if not raw_pages:
         return []
 
-    meta = _extract_doc_meta(raw_pages[0], dept_hint, division_hint)
-    if meta.hearing_date is None:
-        return []
+    return parse_pages(raw_pages, layout, source_url, source_sha256, dept_hint, division_hint, calendar_notes)
 
+
+def parse_pages(raw_pages, layout, source_url, source_sha256, dept_hint=None, division_hint=None, calendar_notes=None):
+    meta = _extract_doc_meta(raw_pages[0], dept_hint, division_hint)
     pages = _strip_repeating_header(raw_pages)
+    if meta.hearing_date is None and not re.search(
+        r"(?i)\b(?:tenta?tive|tenative|law and motion|in the matter of)\b", raw_pages[0]
+    ):
+        return []
+    caption = sections.standalone(pages)
+    if caption is not None:
+        number, title, body = caption
+        outcome, conditional, continued_to = sections._outcome(body, _classify)
+        return [Ruling(
+            ruling_id=hashlib.sha256(f"{source_sha256}:1:{number}".encode()).hexdigest()[:32],
+            ruling_index=1, county=COUNTY_SLUG, dept=meta.dept, division=meta.division,
+            hearing_date=meta.hearing_date, body_text=meta.judge or "",
+            case_number=number, case_title=title, motion_type="", outcome=outcome, outcome_text=body,
+            conditional=conditional, continued_to=continued_to, full_text="\n\n".join(pages).strip(),
+            page_start=1, page_end=len(pages), style=meta.style, parser_version=PARSER_VERSION,
+            source_sha256=source_sha256, source_url=source_url,
+        )]
+    if meta.hearing_date is None and not sections.sections(pages)[2]:
+        return []
+    original = _legacy_entries(pages, meta, source_sha256, source_url)
+    # A packet containing only hyphenated docket numbers has no v1 rows.
+    # Use its own metadata for new entries; the seed is never emitted.
+    seed = None if original else Ruling(
+        ruling_id="", ruling_index=0, county=COUNTY_SLUG, dept=meta.dept,
+        division=meta.division, hearing_date=meta.hearing_date, body_text=meta.judge or "",
+        case_number="", case_title="", motion_type="", outcome="other", outcome_text="",
+        conditional=False, continued_to=None, full_text="", page_start=1, page_end=1,
+        style=meta.style, parser_version=PARSER_VERSION, source_sha256=source_sha256, source_url=source_url,
+    )
+    return sections.reconcile(pages, original, split=_split_after_case, classify=_classify,
+                              layout=layout, fallback=seed, calendar_notes=calendar_notes)[0]
+
+
+def extract_pages(reader):
+    raw_pages, layout = [], {}
+    for i, page in enumerate(reader.pages, 1):
+        text, geometry = sections.page_text(page)
+        raw_pages.append(text)
+        if geometry:
+            layout[str(i)] = geometry
+    return raw_pages, layout
+
+
+def _legacy_entries(pages: list[str], meta: _DocMeta, source_sha256: str, source_url: str) -> list[Ruling]:
+    """Reconstruct v1 links and supply a fallback for non-calendar documents."""
     joined_parts: list[str] = []
     page_offsets: list[int] = []
     cursor = 0

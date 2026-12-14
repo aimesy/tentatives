@@ -64,7 +64,7 @@ class Ruling:
     county: str             # e.g. "el-dorado"
     division: str | None    # "Probate", "Law and Motion", "Civil", "Family Law", ...
     dept: str | None        # e.g. "9", "12"
-    hearing_date: date
+    hearing_date: date | None  # None for an undated order, never substitute the fetch date
     ruling_index: int       # 1-based position within the source
     case_number: str        # e.g. "25PR0206", "SFL20210053"
     case_title: str         # e.g. "MATTER OF ANDRESEN TRUST"
@@ -85,7 +85,7 @@ class Ruling:
 
     def to_row(self) -> dict[str, Any]:
         d = asdict(self)
-        d["hearing_date"] = self.hearing_date.isoformat()
+        d["hearing_date"] = self.hearing_date.isoformat() if self.hearing_date else None
         d["continued_to"] = self.continued_to.isoformat() if self.continued_to else None
         d["ingest_ts"] = self.ingest_ts.isoformat()
         return d
