@@ -25,9 +25,18 @@ def test_live_uses_calendar_days_and_distinct_permanent_ids(tmp_path, monkeypatc
     ]), data / "rulings-002.parquet")
     calendar = {"source": {"a": {"hearing_date": "2025-04-03"}, "b": {"hearing_date": None}}}
     (data / "_calendar.json").write_text(json.dumps(calendar))
-    stats = module.live_stats()
+    coverage = {}
+    stats = module.live_stats(coverage)
     assert stats["rulings"] == 3
     assert stats["pending"] == stats["no_tentative"] == stats["published"] == 1
+    readme = "Intro\n## Parsed Date Coverage\n\n<details>stale</details>\n\n## End\nNotes."
+    updated = module.with_coverage(readme, coverage)
+    assert "Example - 1 rulings across 1 source hashes</summary>" in updated
+    assert "| 2025-04-09 | 2025-04-09 | 1 |" in updated
+    assert "stale" not in updated and updated.endswith("## End\nNotes.")
+    assert module.with_coverage(updated, coverage) == updated
+    assert module.with_coverage("Intro", coverage) == "Intro"
+    assert module.coverage_cell("Civil | <test>") == "Civil &#124; &lt;test&gt;"
     rendered = module.render_live_table(stats)
     # amyc.us reads the figure by this exact label.
     assert "| Parsed rulings | 1 |" in rendered

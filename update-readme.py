@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import html
 import importlib.util
 import json
 import os
@@ -157,7 +158,55 @@ def notice_statuses(directory: Path) -> dict[str, str]:
     return found
 
 
-def live_stats() -> dict[str, int | str]:
+def coverage_cell(value: object) -> str:
+    text = " ".join(str(value or "Unspecified").split())
+    return html.escape(text, quote=False).replace("|", "&#124;")
+
+
+def render_coverage(counties: dict) -> str:
+    """The project homepage reads the summary lines, including during sparse checkouts."""
+    parts = []
+    for slug, county in sorted(counties.items()):
+        # Keep the geographic name here. amyc.us derives the viewer slug
+        # from this name (the viewer label can also include a court division).
+        label = " ".join(word.capitalize() for word in slug.split("-"))
+        count = sum(row["rows"] for row in county["groups"].values())
+        sources = len(county["sources"])
+        parts.extend([
+            "<details>",
+            f"<summary>{label} - {fmt_int(count)} rulings across {fmt_int(sources)} source hashes</summary>",
+            "",
+            "| Division | Department | First hearing date | Last hearing date | Rows |",
+            "|---|---:|---:|---:|---:|",
+        ])
+        for (division, dept), row in sorted(county["groups"].items()):
+            first = row["first"] or "—"
+            last = row["last"] or "—"
+            parts.append(f"| {division} | {dept} | {first} | {last} | {fmt_int(row['rows'])} |")
+        parts.extend(["", "</details>", ""])
+    return "\n".join(parts)
+
+
+def with_coverage(content: str, counties: dict) -> str:
+    # Replace only the generated details, preserving the manual sections.
+    heading = "## Parsed Date Coverage\n"
+    if heading not in content or not counties:
+        return content
+    head, rest = content.split(heading, 1)
+    section, sep, tail = rest.partition("\n## ")
+    first, last = section.find("<details>"), section.rfind("</details>")
+    if first < 0 or last < first:
+        return content
+    prefix = section[:first].replace(
+        "This section reflects normalized rows in `data/<county>/rulings.parquet`.",
+        "Counts include each published ruling once across all `data/<county>/rulings*.parquet` files. "
+        "Pending and no-tentative notices are listed separately above.",
+    )
+    suffix = section[last + len("</details>"):]
+    return head + heading + prefix + render_coverage(counties).rstrip() + suffix + sep + tail
+
+
+def live_stats(coverage: dict | None = None) -> dict[str, int | str]:
     rulings = 0
     pending = 0
     no_tentative = 0
@@ -168,10 +217,16 @@ def live_stats() -> dict[str, int | str]:
 
     for path in sorted(DATA_DIR.glob("*/rulings.parquet")):
         parsed_counties += 1
+        sources: set[str] = set()
+        groups: dict[tuple[str, str], dict] = {}
+        if coverage is not None:
+            coverage[path.parent.name] = {"sources": sources, "groups": groups}
         schema = county_schema(path.parent)
-        columns = [name for name in ("ruling_id", "source_sha256", "hearing_date") if name in schema.names]
+        columns = [name for name in ("ruling_id", "source_sha256", "hearing_date", "division", "dept") if name in schema.names]
         if not columns:
-            rulings += county_num_rows(path.parent)
+            count = county_num_rows(path.parent)
+            rulings += count
+            groups[("Unspecified", "Unspecified")] = {"rows": count, "first": None, "last": None}
             continue
         table = read_county_table(path.parent, columns=columns)
         notices = notice_statuses(path.parent)
@@ -184,6 +239,7 @@ def live_stats() -> dict[str, int | str]:
             rid = record.get("ruling_id")
             if source:
                 source_hashes.add(source)
+                sources.add(source)
             # Multiple references to an identical record in one court PDF
             # have one permanent link in the viewer.
             if rid and rid in seen:
@@ -199,6 +255,13 @@ def live_stats() -> dict[str, int | str]:
             day = fields.get("hearing_date", record.get("hearing_date"))
             if day:
                 dates.append(str(day))
+            if coverage is not None and notices.get(rid) not in ("pending", "no_tentative"):
+                key = (coverage_cell(record.get("division")), coverage_cell(record.get("dept")))
+                row = groups.setdefault(key, {"rows": 0, "first": None, "last": None})
+                row["rows"] += 1
+                if day:
+                    row["first"] = min(row["first"] or str(day), str(day))
+                    row["last"] = max(row["last"] or str(day), str(day))
         if dates:
             first_dates.append(min(dates))
             latest_dates.append(max(dates))
@@ -257,11 +320,12 @@ def with_live_block(content: str, block: str) -> str:
 
 def main() -> None:
     refresh_site_counties()
-    stats = live_stats()
+    coverage = {}
+    stats = live_stats(coverage)
     block = render_live_table(stats)
     LIVE.write_text(block, encoding="utf-8")
     README.write_text(
-        with_live_block(README.read_text(encoding="utf-8"), block),
+        with_coverage(with_live_block(README.read_text(encoding="utf-8"), block), coverage),
         encoding="utf-8",
     )
     print("Updated README.md and LIVE.md")
